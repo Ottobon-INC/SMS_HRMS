@@ -1,10 +1,24 @@
 import React, { useState } from 'react';
-import { Check, Edit2, Save, X, Printer, Plus, Trash2 } from 'lucide-react';
-import { Language, Payslip, Allowance, Deduction, BankDetails, AttendanceRecord, LeaveRequest } from '../types';
+import { Check, Edit2, Save, X, Printer, Plus, Trash2, RefreshCcw } from 'lucide-react';
+import { Language, Payslip, Allowance, Deduction, BankDetails, AttendanceRecord, LeaveRequest, CustomPayrollField, StatutorySnapshot } from '../types';
 import { translations } from '../translations';
 import { numberToWords, formatMonth } from '../lib/utils';
 import { computeAttendanceStats } from '../lib/utils/attendance-stats';
 import SmsLogo from './SmsLogo';
+
+const STANDARD_ALLOWANCE_KEYS = ['hra', 'medicalAllow', 'conveyanceAllow', 'specialAllow'];
+const STANDARD_DEDUCTION_KEYS = [
+  'providentFund',
+  'professionalTax',
+  'esiContribution',
+  'incomeTax',
+  'lossOfPay',
+  'absentPenalty',
+  'missedPunchPenalty',
+  'advanceInstallment',
+  'advanceInstallment_salary',
+  'advanceInstallment_medical'
+];
 
 interface PayrollModuleProps {
   language: Language;
@@ -16,8 +30,19 @@ interface PayrollModuleProps {
   employeeJoiningDate?: string;
   employeeExperience?: number;
   employeeBankDetails?: BankDetails;
-  onUpdatePayslip: (updatedSlip: Payslip) => void;
-  onUpdateBankDetails?: (details: BankDetails) => void;
+  employeePanNo?: string;
+  employeePfUan?: string;
+  employeeEsiNo?: string;
+  employeeCustomFields?: CustomPayrollField[];
+  onUpdatePayslip?: (updatedSlip: Payslip) => void | Promise<void>;
+  onUpdateBankDetails?: (details: BankDetails) => void | Promise<void>;
+  onUpdatePayrollProfile?: (updates: {
+    bankDetails: BankDetails;
+    panNo: string;
+    pfUan: string;
+    esiNo: string;
+    customPayrollFields: CustomPayrollField[];
+  }) => void | Promise<void>;
   attendanceRecords?: AttendanceRecord[];
   leaveRequests?: LeaveRequest[];
   missedPunchRequests?: import('../types').MissedPunchRequest[];
@@ -33,8 +58,13 @@ export default function PayrollModule({
   employeeJoiningDate,
   employeeExperience,
   employeeBankDetails,
+  employeePanNo = '',
+  employeePfUan = '',
+  employeeEsiNo = '',
+  employeeCustomFields = [],
   onUpdatePayslip,
   onUpdateBankDetails,
+  onUpdatePayrollProfile,
   attendanceRecords = [],
   leaveRequests = [],
   missedPunchRequests = []
@@ -61,6 +91,7 @@ export default function PayrollModule({
 
   // Editing state
   const [isEditing, setIsEditing] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [draftBasicPay, setDraftBasicPay] = useState<number>(0);
   const [draftAllowances, setDraftAllowances] = useState<Allowance[]>([]);
   const [draftDeductions, setDraftDeductions] = useState<Deduction[]>([]);
@@ -75,6 +106,10 @@ export default function PayrollModule({
   const [draftBankName, setDraftBankName] = useState<string>('');
   const [draftBankIfsc, setDraftBankIfsc] = useState<string>('');
   const [draftBankAccountType, setDraftBankAccountType] = useState<string>('savings');
+  const [draftPanNo, setDraftPanNo] = useState<string>('');
+  const [draftPfUan, setDraftPfUan] = useState<string>('');
+  const [draftEsiNo, setDraftEsiNo] = useState<string>('');
+  const [draftCustomFields, setDraftCustomFields] = useState<CustomPayrollField[]>([]);
 
   const activeSlip = sortedPayslips.find(p => p.id === selectedSlipId) || sortedPayslips[0];
 
@@ -86,27 +121,40 @@ export default function PayrollModule({
     );
   }
 
-  // --- Computed Fallback for Missing Stats ---
-  // If the database is missing these columns (due to Supabase schema lag), compute them on the fly
-  let displayDaysPresent = activeSlip.daysPresent ?? 0;
-  let displayLeavesTaken = activeSlip.leavesTaken ?? 0;
-  let displayPaidLeaves = activeSlip.paidLeaves ?? 0;
-  let displayLopDays = activeSlip.lopDays ?? 0;
-  let displayAbsentDays = activeSlip.absentDays ?? 0;
+  // --- Resolved Bank, Statutory & Custom Fields (Employee Master + Payslip Snapshot) ---
+  const snap = activeSlip.statutorySnapshot;
+  const displayBankDetails: BankDetails | undefined = (
+    employeeBankDetails && (employeeBankDetails.bankName || employeeBankDetails.accountNumber || employeeBankDetails.ifsc)
+  ) ? employeeBankDetails : snap?.bankDetails;
+  const displayPanNo = (employeePanNo || snap?.panNo || '').trim();
+  const displayPfUan = (employeePfUan || snap?.pfUan || '').trim();
+  const displayEsiNo = (employeeEsiNo || snap?.esiNo || '').trim();
 
-  // Always compute dynamically from employee's actual attendance records + leave requests + joining date + missed punches
+  const mergedCustomFieldsMap = new Map<string, CustomPayrollField>();
+  [...(snap?.customFields || []), ...(employeeCustomFields || []), ...(activeSlip.customFields || [])].forEach(cf => {
+    if (cf && (cf.label?.trim() || cf.value?.trim())) {
+      const key = (cf.label || cf.id).trim().toLowerCase();
+      mergedCustomFieldsMap.set(key, { id: cf.id, label: cf.label.trim(), value: cf.value.trim() });
+    }
+  });
+  const displayCustomFields = Array.from(mergedCustomFieldsMap.values());
+
+  // --- Computed Stats vs Manual Overrides ---
   const stats = computeAttendanceStats(activeSlip.month, attendanceRecords, leaveRequests, employeeJoiningDate, missedPunchRequests);
-  // Working days is always total calendar days in that month (30 or 31), never '-'
-  let displayWorkingDays = stats.workingDays || activeSlip.workingDays || 30;
+  const useManualStats = Boolean(activeSlip.isManuallyEdited);
 
-  if (stats.hasData) {
-    displayWorkingDays = stats.workingDays;
-    displayDaysPresent = stats.daysPresent;
-    displayLeavesTaken = stats.leavesTaken;
-    displayPaidLeaves = stats.paidLeaves;
-    displayLopDays = stats.lopDays;
-    displayAbsentDays = stats.absentDays;
-  }
+  let displayWorkingDays = useManualStats
+    ? (activeSlip.workingDays ?? stats.workingDays ?? 30)
+    : (stats.workingDays || activeSlip.workingDays || 30);
+  let displayDaysPresent = useManualStats
+    ? (activeSlip.daysPresent ?? 0)
+    : (stats.hasData ? stats.daysPresent : (activeSlip.daysPresent ?? 0));
+  let displayLeavesTaken = useManualStats
+    ? (activeSlip.leavesTaken ?? 0)
+    : (stats.hasData ? stats.leavesTaken : (activeSlip.leavesTaken ?? 0));
+  let displayPaidLeaves = stats.hasData ? stats.paidLeaves : (activeSlip.paidLeaves ?? 0);
+  let displayLopDays = stats.hasData ? stats.lopDays : (activeSlip.lopDays ?? 0);
+  let displayAbsentDays = stats.hasData ? stats.absentDays : (activeSlip.absentDays ?? 0);
   const hasAttendanceData = stats.hasData;
 
   // Formatting helpers
@@ -131,9 +179,9 @@ export default function PayrollModule({
     ? Math.round(stats.missedPunchPenaltyHalfDays * 0.5 * dailyPay) 
     : 0;
 
-  // Build active deductions list: ensure LOP (1x), Absent (2x), and Missed Punch penalties are applied
+  // Build active deductions list: ensure LOP (1x), Absent (2x), and Missed Punch penalties are applied unless manually edited
   let deductionsList: Deduction[] = [...baseDeductionsList];
-  if (!isEditing && stats.hasData) {
+  if (!isEditing && !activeSlip.isManuallyEdited && stats.hasData) {
     deductionsList = deductionsList.filter(d => d.nameKey !== 'lossOfPay' && d.nameKey !== 'absentPenalty' && d.nameKey !== 'missedPunchPenalty');
     if (liveLopDeduction > 0) {
       deductionsList.push({ nameKey: 'lossOfPay', amount: liveLopDeduction });
@@ -180,16 +228,24 @@ export default function PayrollModule({
     setDraftWorkingDays(displayWorkingDays || 0);
     setDraftDaysPresent(displayDaysPresent || 0);
     setDraftLeavesTaken(displayLeavesTaken || 0);
-    setDraftBankAccountNo(employeeBankDetails?.accountNumber || '');
-    setDraftBankName(employeeBankDetails?.bankName || '');
-    setDraftBankIfsc(employeeBankDetails?.ifsc || '');
-    setDraftBankAccountType(employeeBankDetails?.accountType || 'savings');
+    setDraftBankAccountNo(displayBankDetails?.accountNumber || '');
+    setDraftBankName(displayBankDetails?.bankName || '');
+    setDraftBankIfsc(displayBankDetails?.ifsc || '');
+    setDraftBankAccountType(displayBankDetails?.accountType || 'savings');
+    setDraftPanNo(displayPanNo || '');
+    setDraftPfUan(displayPfUan || '');
+    setDraftEsiNo(displayEsiNo || '');
+    setDraftCustomFields(displayCustomFields.map(cf => ({ ...cf })));
     setIsEditing(true);
   };
 
   // Allowance handlers
   const handleAddAllowance = () => {
     setDraftAllowances([...draftAllowances, { nameKey: 'specialAllow', amount: 0 }]);
+  };
+
+  const handleAddCustomAllowance = () => {
+    setDraftAllowances([...draftAllowances, { nameKey: '', amount: 0 }]);
   };
 
   const handleUpdateAllowance = (index: number, field: keyof Allowance, value: any) => {
@@ -210,6 +266,10 @@ export default function PayrollModule({
     setDraftDeductions([...draftDeductions, { nameKey: 'professionalTax', amount: 0 }]);
   };
 
+  const handleAddCustomDeduction = () => {
+    setDraftDeductions([...draftDeductions, { nameKey: '', amount: 0 }]);
+  };
+
   const handleUpdateDeduction = (index: number, field: keyof Deduction, value: any) => {
     setDraftDeductions(draftDeductions.map((item, idx) => {
       if (idx === index) {
@@ -223,30 +283,85 @@ export default function PayrollModule({
     setDraftDeductions(draftDeductions.filter((_, idx) => idx !== index));
   };
 
+  // Custom Statutory / Slip Field handlers
+  const handleAddCustomField = () => {
+    setDraftCustomFields([
+      ...draftCustomFields,
+      { id: `cf-${Date.now()}-${Math.floor(Math.random() * 1000)}`, label: '', value: '' }
+    ]);
+  };
+
+  const handleUpdateCustomField = (index: number, field: 'label' | 'value', val: string) => {
+    setDraftCustomFields(draftCustomFields.map((item, idx) => (idx === index ? { ...item, [field]: val } : item)));
+  };
+
+  const handleRemoveCustomField = (index: number) => {
+    setDraftCustomFields(draftCustomFields.filter((_, idx) => idx !== index));
+  };
+
   // Save changes
-  const handleSaveChanges = () => {
-    if (onUpdatePayslip) {
-      onUpdatePayslip({
-        ...activeSlip,
-        basicPay: draftBasicPay,
-        allowances: draftAllowances,
-        deductions: draftDeductions,
-        advanceMoneyTaken: draftAdvanceTaken,
-        advanceMoneyAmount: draftAdvanceTaken ? draftAdvanceAmount : 0,
-        workingDays: draftWorkingDays,
-        daysPresent: draftDaysPresent,
-        leavesTaken: draftLeavesTaken,
-      });
+  const handleSaveChanges = async () => {
+    const cleanedBank: BankDetails = {
+      accountNumber: draftBankAccountNo.trim(),
+      bankName: draftBankName.trim(),
+      ifsc: draftBankIfsc.trim().toUpperCase(),
+      accountType: draftBankAccountType as 'savings' | 'current'
+    };
+    const cleanedPan = draftPanNo.trim().toUpperCase();
+    const cleanedPfUan = draftPfUan.trim();
+    const cleanedEsiNo = draftEsiNo.trim();
+    const cleanedCustomFields = draftCustomFields
+      .map(cf => ({ id: cf.id, label: cf.label.trim(), value: cf.value.trim() }))
+      .filter(cf => cf.label.length > 0 || cf.value.length > 0);
+    const cleanedAllowances = draftAllowances
+      .map(a => ({ nameKey: (a.nameKey || '').trim() || 'Custom Earning', amount: Number(a.amount || 0) }));
+    const cleanedDeductions = draftDeductions
+      .map(d => ({ nameKey: (d.nameKey || '').trim() || 'Custom Deduction', amount: Number(d.amount || 0) }));
+
+    const statutorySnapshot: StatutorySnapshot = {
+      panNo: cleanedPan,
+      pfUan: cleanedPfUan,
+      esiNo: cleanedEsiNo,
+      bankDetails: cleanedBank,
+      customFields: cleanedCustomFields
+    };
+
+    setIsSaving(true);
+    try {
+      if (onUpdatePayrollProfile) {
+        await onUpdatePayrollProfile({
+          bankDetails: cleanedBank,
+          panNo: cleanedPan,
+          pfUan: cleanedPfUan,
+          esiNo: cleanedEsiNo,
+          customPayrollFields: cleanedCustomFields
+        });
+      } else if (onUpdateBankDetails) {
+        await onUpdateBankDetails(cleanedBank);
+      }
+
+      if (onUpdatePayslip) {
+        await onUpdatePayslip({
+          ...activeSlip,
+          basicPay: draftBasicPay,
+          allowances: cleanedAllowances,
+          deductions: cleanedDeductions,
+          advanceMoneyTaken: draftAdvanceTaken,
+          advanceMoneyAmount: draftAdvanceTaken ? draftAdvanceAmount : 0,
+          workingDays: draftWorkingDays,
+          daysPresent: draftDaysPresent,
+          leavesTaken: draftLeavesTaken,
+          isManuallyEdited: true,
+          customFields: cleanedCustomFields,
+          statutorySnapshot
+        });
+      }
+      setIsEditing(false);
+    } catch (err: any) {
+      alert(err?.message || 'Failed to save payroll changes.');
+    } finally {
+      setIsSaving(false);
     }
-    if (onUpdateBankDetails) {
-      onUpdateBankDetails({
-        accountNumber: draftBankAccountNo,
-        bankName: draftBankName,
-        ifsc: draftBankIfsc,
-        accountType: draftBankAccountType as any
-      });
-    }
-    setIsEditing(false);
   };
 
   return (
@@ -399,15 +514,38 @@ export default function PayrollModule({
             )}
             {hasAttendanceData && <div className="mb-6" />}
 
-            {/* 5. Bank Details */}
-            {employeeBankDetails && (
-              <div className="grid grid-cols-6 border border-black mb-6 text-center">
+            {/* 5. Bank & Statutory Details + Custom Fields */}
+            <div className="border border-black mb-6 text-xs">
+              <div className="grid grid-cols-6 border-b border-black text-center">
                 <div className="p-2 border-r border-black font-bold bg-gray-100">{t.bankName || 'Bank Name'}</div>
-                <div className="p-2 border-r border-black col-span-2">{employeeBankDetails.bankName || '-'}</div>
+                <div className="p-2 border-r border-black">{displayBankDetails?.bankName || '-'}</div>
                 <div className="p-2 border-r border-black font-bold bg-gray-100">{t.bankAccountNo || 'Account No'}</div>
-                <div className="p-2 col-span-2 font-mono">{employeeBankDetails.accountNumber || '-'}</div>
+                <div className="p-2 border-r border-black font-mono">{displayBankDetails?.accountNumber || '-'}</div>
+                <div className="p-2 border-r border-black font-bold bg-gray-100">{t.bankIfsc || 'IFSC Code'}</div>
+                <div className="p-2 font-mono">{displayBankDetails?.ifsc || '-'}</div>
               </div>
-            )}
+              <div className={`grid grid-cols-6 text-center ${displayCustomFields.length > 0 ? 'border-b border-black' : ''}`}>
+                <div className="p-2 border-r border-black font-bold bg-gray-100">{t.panNo || 'PAN No'}</div>
+                <div className="p-2 border-r border-black font-mono uppercase">{displayPanNo || '-'}</div>
+                <div className="p-2 border-r border-black font-bold bg-gray-100">{t.pfUan || 'PF UAN'}</div>
+                <div className="p-2 border-r border-black font-mono">{displayPfUan || '-'}</div>
+                <div className="p-2 border-r border-black font-bold bg-gray-100">{t.esiNo || 'ESI No'}</div>
+                <div className="p-2 font-mono">{displayEsiNo || '-'}</div>
+              </div>
+              {displayCustomFields.length > 0 && (
+                <div className="grid grid-cols-2 divide-x divide-black">
+                  {displayCustomFields.map((cf, idx) => (
+                    <div
+                      key={cf.id || idx}
+                      className={`flex justify-between p-2 ${idx >= 2 ? 'border-t border-black' : ''}`}
+                    >
+                      <span className="font-bold text-slate-800">{cf.label || 'Custom Field'}</span>
+                      <span className="font-mono">{cf.value || '-'}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
             {/* 6. Earnings and Deductions Table */}
             <div className="border border-black mb-6">
@@ -501,38 +639,113 @@ export default function PayrollModule({
         ) : (
           /* ----- EDIT MODE VIEW ----- */
           <div className="relative z-10">
-            {/* Attendance & Bank Details Editors */}
+            {/* Attendance & Bank / Statutory Details Editors */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-8 py-4 border-b border-slate-100">
               <div className="space-y-4">
-                <h3 className="text-sm font-bold text-blue-700 border-l-3 border-blue-500 pl-2.5 uppercase">{t.attendanceSummary || 'Attendance'}</h3>
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-blue-700 border-l-3 border-blue-500 pl-2.5 uppercase">{t.attendanceSummary || 'Attendance'}</h3>
+                  {hasAttendanceData && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraftWorkingDays(stats.workingDays);
+                        setDraftDaysPresent(stats.daysPresent);
+                        setDraftLeavesTaken(stats.leavesTaken);
+                      }}
+                      className="flex items-center gap-1 text-[10px] font-bold text-blue-600 hover:text-blue-800 bg-blue-50 px-2 py-1 rounded-lg cursor-pointer"
+                      title="Sync from live attendance records"
+                    >
+                      <RefreshCcw className="w-3 h-3" />
+                      <span>{language === 'te' ? 'హాజరు సింక్' : 'Sync Attendance'}</span>
+                    </button>
+                  )}
+                </div>
                 <div className="flex justify-between items-center text-sm border-b pb-2">
                   <span>{t.workingDays || 'Working Days'}</span>
-                  <input type="number" value={draftWorkingDays} onChange={(e) => setDraftWorkingDays(Number(e.target.value))} className="w-24 text-right border rounded p-1"/>
+                  <input type="number" value={draftWorkingDays} onChange={(e) => setDraftWorkingDays(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
                 </div>
                 <div className="flex justify-between items-center text-sm border-b pb-2">
                   <span>{t.daysPresent || 'Days Present'}</span>
-                  <input type="number" step="0.5" value={draftDaysPresent} onChange={(e) => setDraftDaysPresent(Number(e.target.value))} className="w-24 text-right border rounded p-1"/>
+                  <input type="number" step="0.5" value={draftDaysPresent} onChange={(e) => setDraftDaysPresent(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
                 </div>
                 <div className="flex justify-between items-center text-sm border-b pb-2">
                   <span>{t.leavesTaken || 'Leaves Taken'}</span>
-                  <input type="number" step="0.5" value={draftLeavesTaken} onChange={(e) => setDraftLeavesTaken(Number(e.target.value))} className="w-24 text-right border rounded p-1"/>
+                  <input type="number" step="0.5" value={draftLeavesTaken} onChange={(e) => setDraftLeavesTaken(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
                 </div>
               </div>
 
-              {onUpdateBankDetails && (
+              {(onUpdatePayrollProfile || onUpdateBankDetails) && (
                 <div className="space-y-4">
-                  <h3 className="text-sm font-bold text-indigo-700 border-l-3 border-indigo-500 pl-2.5 uppercase">{t.bankDetails || 'Bank Details'}</h3>
+                  <h3 className="text-sm font-bold text-indigo-700 border-l-3 border-indigo-500 pl-2.5 uppercase">
+                    {t.bankDetails || 'Bank Details'} & {t.statutoryDetails || 'Statutory Info'}
+                  </h3>
                   <div className="flex justify-between items-center text-sm border-b pb-2">
                     <span>{t.bankName || 'Bank Name'}</span>
-                    <input type="text" value={draftBankName} onChange={(e) => setDraftBankName(e.target.value)} className="w-40 text-right border rounded p-1"/>
+                    <input type="text" value={draftBankName} onChange={(e) => setDraftBankName(e.target.value)} placeholder="e.g. HDFC Bank" className="w-44 text-right border rounded px-2 py-1 text-xs"/>
                   </div>
                   <div className="flex justify-between items-center text-sm border-b pb-2">
                     <span>{t.bankAccountNo || 'Account No'}</span>
-                    <input type="text" value={draftBankAccountNo} onChange={(e) => setDraftBankAccountNo(e.target.value)} className="w-40 text-right border rounded p-1 font-mono text-xs"/>
+                    <input type="text" value={draftBankAccountNo} onChange={(e) => setDraftBankAccountNo(e.target.value)} placeholder="Account number" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs"/>
                   </div>
                   <div className="flex justify-between items-center text-sm border-b pb-2">
                     <span>{t.bankIfsc || 'IFSC'}</span>
-                    <input type="text" value={draftBankIfsc} onChange={(e) => setDraftBankIfsc(e.target.value)} className="w-40 text-right border rounded p-1 font-mono text-xs"/>
+                    <input type="text" value={draftBankIfsc} onChange={(e) => setDraftBankIfsc(e.target.value.toUpperCase())} placeholder="e.g. HDFC0001234" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs uppercase"/>
+                  </div>
+                  <div className="flex justify-between items-center text-sm border-b pb-2">
+                    <span>{t.esiNo || 'ESI No'}</span>
+                    <input type="text" value={draftEsiNo} onChange={(e) => setDraftEsiNo(e.target.value)} placeholder="e.g. 1234567890" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                  </div>
+                  <div className="flex justify-between items-center text-sm border-b pb-2">
+                    <span>{t.pfUan || 'PF UAN'}</span>
+                    <input type="text" value={draftPfUan} onChange={(e) => setDraftPfUan(e.target.value)} placeholder="e.g. 100123456789" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                  </div>
+                  <div className="flex justify-between items-center text-sm border-b pb-2">
+                    <span>{t.panNo || 'PAN No'}</span>
+                    <input type="text" maxLength={20} value={draftPanNo} onChange={(e) => setDraftPanNo(e.target.value.toUpperCase())} placeholder="e.g. ABCDE1234F" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs uppercase"/>
+                  </div>
+
+                  {/* Dynamic Admin Custom Fields */}
+                  <div className="pt-2 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-600 uppercase tracking-wider">
+                        {t.customFieldsLabel || 'Custom Fields'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleAddCustomField}
+                        className="flex items-center gap-1 text-xs font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>{t.addCustomField || '+ Custom'}</span>
+                      </button>
+                    </div>
+
+                    {draftCustomFields.map((cf, index) => (
+                      <div key={cf.id || index} className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={cf.label}
+                          onChange={(e) => handleUpdateCustomField(index, 'label', e.target.value)}
+                          placeholder={language === 'te' ? 'ఫీల్డ్ పేరు (ఉదా: ఆధార్)' : 'Field Name (e.g. Aadhaar)'}
+                          className="flex-1 min-w-0 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-700"
+                        />
+                        <input
+                          type="text"
+                          value={cf.value}
+                          onChange={(e) => handleUpdateCustomField(index, 'value', e.target.value)}
+                          placeholder={language === 'te' ? 'విలువ' : 'Value'}
+                          className="flex-1 min-w-0 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-700"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveCustomField(index)}
+                          className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg cursor-pointer"
+                          title="Remove field"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
@@ -543,38 +756,97 @@ export default function PayrollModule({
                 <h3 className="text-sm font-bold text-teal-700 border-l-3 border-teal-500 pl-2.5 uppercase">Earnings</h3>
                 <div className="flex justify-between items-center text-sm border-b pb-2">
                   <span>Basic</span>
-                  <input type="number" value={draftBasicPay} onChange={(e) => setDraftBasicPay(Number(e.target.value))} className="w-24 text-right border rounded p-1"/>
+                  <input type="number" value={draftBasicPay} onChange={(e) => setDraftBasicPay(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
                 </div>
-                {allowancesList.map((item, index) => (
-                  <div key={index} className="flex justify-between items-center gap-2">
-                    <select value={item.nameKey} onChange={(e) => handleUpdateAllowance(index, 'nameKey', e.target.value)} className="border p-1 text-xs">
-                      <option value="hra">HRA</option><option value="medicalAllow">Medical</option><option value="specialAllow">Special</option>
-                    </select>
-                    <input type="number" value={item.amount} onChange={(e) => handleUpdateAllowance(index, 'amount', Number(e.target.value))} className="w-20 text-right border rounded p-1"/>
-                    <button onClick={() => handleRemoveAllowance(index)}><Trash2 className="w-4 h-4 text-rose-500"/></button>
-                  </div>
-                ))}
-                <button onClick={handleAddAllowance} className="text-xs text-teal-600 font-bold">+ Add Allowance</button>
+                {allowancesList.map((item, index) => {
+                  const isStandard = STANDARD_ALLOWANCE_KEYS.includes(item.nameKey);
+                  return (
+                    <div key={index} className="flex flex-wrap sm:flex-nowrap justify-between items-center gap-2">
+                      <select
+                        value={isStandard ? item.nameKey : '__custom__'}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          handleUpdateAllowance(index, 'nameKey', val === '__custom__' ? '' : val);
+                        }}
+                        className="border rounded px-2 py-1 text-xs"
+                      >
+                        <option value="hra">HRA</option>
+                        <option value="medicalAllow">Medical</option>
+                        <option value="conveyanceAllow">Conveyance</option>
+                        <option value="specialAllow">Special</option>
+                        <option value="__custom__">Custom</option>
+                      </select>
+                      {!isStandard && (
+                        <input
+                          type="text"
+                          value={item.nameKey}
+                          onChange={(e) => handleUpdateAllowance(index, 'nameKey', e.target.value)}
+                          placeholder="Custom name..."
+                          className="flex-1 min-w-[100px] border rounded px-2 py-1 text-xs"
+                        />
+                      )}
+                      <input type="number" value={item.amount} onChange={(e) => handleUpdateAllowance(index, 'amount', Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                      <button type="button" onClick={() => handleRemoveAllowance(index)} className="cursor-pointer"><Trash2 className="w-4 h-4 text-rose-500"/></button>
+                    </div>
+                  );
+                })}
+                <div className="flex items-center gap-4">
+                  <button type="button" onClick={handleAddAllowance} className="text-xs text-teal-600 font-bold cursor-pointer">+ Add Allowance</button>
+                  <button type="button" onClick={handleAddCustomAllowance} className="text-xs text-indigo-600 font-bold cursor-pointer">+ Custom Earning</button>
+                </div>
               </div>
 
               <div className="space-y-4">
                 <h3 className="text-sm font-bold text-rose-700 border-l-3 border-rose-500 pl-2.5 uppercase">Deductions</h3>
-                {deductionsList.map((item, index) => (
-                  <div key={index} className="flex justify-between items-center gap-2">
-                    <select value={item.nameKey} onChange={(e) => handleUpdateDeduction(index, 'nameKey', e.target.value)} className="border p-1 text-xs">
-                      <option value="providentFund">PF</option><option value="professionalTax">PT</option>
-                    </select>
-                    <input type="number" value={item.amount} onChange={(e) => handleUpdateDeduction(index, 'amount', Number(e.target.value))} className="w-20 text-right border rounded p-1"/>
-                    <button onClick={() => handleRemoveDeduction(index)}><Trash2 className="w-4 h-4 text-rose-500"/></button>
-                  </div>
-                ))}
-                <button onClick={handleAddDeduction} className="text-xs text-rose-600 font-bold">+ Add Deduction</button>
+                {deductionsList.map((item, index) => {
+                  const isStandard = STANDARD_DEDUCTION_KEYS.includes(item.nameKey);
+                  return (
+                    <div key={index} className="flex flex-wrap sm:flex-nowrap justify-between items-center gap-2">
+                      <select
+                        value={isStandard ? item.nameKey : '__custom__'}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          handleUpdateDeduction(index, 'nameKey', val === '__custom__' ? '' : val);
+                        }}
+                        className="border rounded px-2 py-1 text-xs"
+                      >
+                        <option value="providentFund">PF</option>
+                        <option value="professionalTax">PT</option>
+                        <option value="esiContribution">ESI</option>
+                        <option value="incomeTax">TDS</option>
+                        <option value="lossOfPay">LOP</option>
+                        <option value="absentPenalty">Absent</option>
+                        <option value="missedPunchPenalty">Missed Punch</option>
+                        <option value="advanceInstallment_salary">Salary Advance</option>
+                        <option value="advanceInstallment_medical">Medical Advance</option>
+                        <option value="__custom__">Custom</option>
+                      </select>
+                      {!isStandard && (
+                        <input
+                          type="text"
+                          value={item.nameKey}
+                          onChange={(e) => handleUpdateDeduction(index, 'nameKey', e.target.value)}
+                          placeholder="Custom name..."
+                          className="flex-1 min-w-[100px] border rounded px-2 py-1 text-xs"
+                        />
+                      )}
+                      <input type="number" value={item.amount} onChange={(e) => handleUpdateDeduction(index, 'amount', Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                      <button type="button" onClick={() => handleRemoveDeduction(index)} className="cursor-pointer"><Trash2 className="w-4 h-4 text-rose-500"/></button>
+                    </div>
+                  );
+                })}
+                <div className="flex items-center gap-4">
+                  <button type="button" onClick={handleAddDeduction} className="text-xs text-rose-600 font-bold cursor-pointer">+ Add Deduction</button>
+                  <button type="button" onClick={handleAddCustomDeduction} className="text-xs text-indigo-600 font-bold cursor-pointer">+ Custom Deduction</button>
+                </div>
               </div>
             </div>
 
             <div className="mt-8 flex justify-end gap-3">
-              <button onClick={() => setIsEditing(false)} className="bg-slate-100 px-5 py-2.5 rounded-xl font-bold text-xs">Cancel</button>
-              <button onClick={handleSaveChanges} className="bg-teal-600 text-white px-5 py-2.5 rounded-xl font-bold text-xs">Save Changes</button>
+              <button type="button" disabled={isSaving} onClick={() => setIsEditing(false)} className="bg-slate-100 hover:bg-slate-200 px-5 py-2.5 rounded-xl font-bold text-xs cursor-pointer disabled:opacity-50">Cancel</button>
+              <button type="button" disabled={isSaving} onClick={handleSaveChanges} className="bg-teal-600 hover:bg-teal-700 text-white px-5 py-2.5 rounded-xl font-bold text-xs cursor-pointer disabled:opacity-50">
+                {isSaving ? (language === 'te' ? 'సేవ్ అవుతోంది...' : 'Saving...') : 'Save Changes'}
+              </button>
             </div>
           </div>
         )}

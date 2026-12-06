@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS "sms_hrms_employees" (
     "experience" NUMERIC(4, 1) DEFAULT 0.0,
     "dob" DATE,
     "bank_details" JSONB DEFAULT '{}'::jsonb,
+    "pan_no" VARCHAR(20),
+    "pf_uan" VARCHAR(30),
+    "esi_no" VARCHAR(30),
+    "custom_payroll_fields" JSONB DEFAULT '[]'::jsonb,
     "created_at" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -82,6 +86,9 @@ CREATE TABLE IF NOT EXISTS "sms_hrms_payroll" (
     "working_days" NUMERIC(5, 2) DEFAULT NULL,
     "days_present" NUMERIC(5, 2) DEFAULT NULL,
     "leaves_taken" NUMERIC(5, 2) DEFAULT NULL,
+    "is_manually_edited" BOOLEAN DEFAULT FALSE,
+    "statutory_snapshot" JSONB DEFAULT '{}'::jsonb,
+    "custom_fields" JSONB DEFAULT '[]'::jsonb,
     "created_at" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT unique_employee_payroll_month UNIQUE ("employee_id", "month")
 );

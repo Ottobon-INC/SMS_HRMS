@@ -39,6 +39,7 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
           advancesList = json.sms_hrms_advance_requests || [];
           pinsList = json.sms_hrms_location_pins || [];
           quotaList = json.sms_hrms_monthly_leave_quota || [];
+          missedPunchesList = json.sms_hrms_missed_punch_requests || [];
           fetchedFromDirectory = true;
         }
       }
@@ -278,9 +279,12 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
         deductions: Array.isArray(p.deductions) ? p.deductions : [],
         advanceMoneyTaken: p.advance_money_taken,
         advanceMoneyAmount: Number(p.advance_money_amount),
-        workingDays: p.working_days ? Number(p.working_days) : undefined,
-        daysPresent: p.days_present ? Number(p.days_present) : undefined,
-        leavesTaken: p.leaves_taken ? Number(p.leaves_taken) : undefined
+        workingDays: p.working_days !== null && p.working_days !== undefined ? Number(p.working_days) : undefined,
+        daysPresent: p.days_present !== null && p.days_present !== undefined ? Number(p.days_present) : undefined,
+        leavesTaken: p.leaves_taken !== null && p.leaves_taken !== undefined ? Number(p.leaves_taken) : undefined,
+        isManuallyEdited: Boolean(p.is_manually_edited),
+        customFields: Array.isArray(p.custom_fields) ? p.custom_fields : [],
+        statutorySnapshot: p.statutory_snapshot && typeof p.statutory_snapshot === 'object' ? p.statutory_snapshot : undefined
       }))
       .sort((a, b) => (b.month || '').localeCompare(a.month || ''));
 
@@ -320,6 +324,10 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
       gender: emp.gender as 'male' | 'female' | 'other' | undefined,
       experience: Number(emp.experience) || 0,
       bankDetails: emp.bank_details as any,
+      panNo: emp.pan_no || '',
+      pfUan: emp.pf_uan || '',
+      esiNo: emp.esi_no || '',
+      customPayrollFields: Array.isArray(emp.custom_payroll_fields) ? emp.custom_payroll_fields : [],
       isCheckedIn,
       leaveBalance,
       monthlyQuota,
@@ -381,7 +389,11 @@ export async function createEmployee(emp: Omit<Employee, 'isCheckedIn' | 'leaveB
       phone: emp.phone || null,
       gender: emp.gender || null,
       experience: emp.experience || 0,
-      bank_details: emp.bankDetails || null
+      bank_details: emp.bankDetails || null,
+      pan_no: emp.panNo ? emp.panNo.trim().toUpperCase() : null,
+      pf_uan: emp.pfUan ? emp.pfUan.trim() : null,
+      esi_no: emp.esiNo ? emp.esiNo.trim() : null,
+      custom_payroll_fields: Array.isArray(emp.customPayrollFields) ? emp.customPayrollFields : []
     }]);
 
   if (error) {
@@ -421,6 +433,66 @@ export async function createEmployee(emp: Omit<Employee, 'isCheckedIn' | 'leaveB
 }
 
 export async function updateEmployee(id: string, fields: Partial<Employee>): Promise<void> {
+  const hasPayrollProfileFields =
+    fields.bankDetails !== undefined ||
+    fields.panNo !== undefined ||
+    fields.pfUan !== undefined ||
+    fields.esiNo !== undefined ||
+    fields.customPayrollFields !== undefined;
+
+  const hasCoreFields =
+    fields.name !== undefined ||
+    fields.email !== undefined ||
+    fields.designation !== undefined ||
+    fields.joiningDate !== undefined ||
+    fields.basicSalary !== undefined ||
+    fields.role !== undefined ||
+    fields.password !== undefined ||
+    fields.status !== undefined ||
+    fields.phone !== undefined ||
+    fields.gender !== undefined ||
+    fields.experience !== undefined;
+
+  // If payroll/statutory profile fields are being updated, route through backend admin API first
+  if (hasPayrollProfileFields && typeof window !== 'undefined') {
+    const token = localStorage.getItem('hrms_auth_token');
+    if (token) {
+      try {
+        const res = await fetch(`/api/hrms/employees/${encodeURIComponent(id)}/payroll-profile`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({
+            bankDetails: fields.bankDetails,
+            panNo: fields.panNo,
+            pfUan: fields.pfUan,
+            esiNo: fields.esiNo,
+            customPayrollFields: fields.customPayrollFields
+          })
+        });
+        if (res.ok && !hasCoreFields) {
+          return;
+        }
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          if (res.status === 401 || res.status === 403) {
+            throw new Error(errJson.error || 'Unauthorized');
+          }
+          // If schema missing or API error, throw clearly unless backend offline (502/404)
+          if (res.status === 500 && errJson.details) {
+            throw new Error(errJson.error || errJson.details);
+          }
+        }
+      } catch (apiErr: any) {
+        if (apiErr?.message && !String(apiErr.message).includes('Failed to fetch')) {
+          throw apiErr;
+        }
+      }
+    }
+  }
+
   const updatePayload: any = {};
   if (fields.name !== undefined) updatePayload.name = fields.name;
   if (fields.email !== undefined) updatePayload.email = fields.email;
@@ -434,6 +506,10 @@ export async function updateEmployee(id: string, fields: Partial<Employee>): Pro
   if (fields.gender !== undefined) updatePayload.gender = fields.gender;
   if (fields.experience !== undefined) updatePayload.experience = fields.experience;
   if (fields.bankDetails !== undefined) updatePayload.bank_details = fields.bankDetails;
+  if (fields.panNo !== undefined) updatePayload.pan_no = fields.panNo ? fields.panNo.trim().toUpperCase() : null;
+  if (fields.pfUan !== undefined) updatePayload.pf_uan = fields.pfUan ? fields.pfUan.trim() : null;
+  if (fields.esiNo !== undefined) updatePayload.esi_no = fields.esiNo ? fields.esiNo.trim() : null;
+  if (fields.customPayrollFields !== undefined) updatePayload.custom_payroll_fields = fields.customPayrollFields;
 
   if (Object.keys(updatePayload).length > 0) {
     const { error } = await supabase
@@ -441,19 +517,7 @@ export async function updateEmployee(id: string, fields: Partial<Employee>): Pro
       .update(updatePayload)
       .eq('id', id);
     if (error) {
-      // Fallback: strip new columns and retry
-      delete updatePayload.status;
-      delete updatePayload.phone;
-      delete updatePayload.gender;
-      delete updatePayload.experience;
-      delete updatePayload.bank_details;
-      if (Object.keys(updatePayload).length > 0) {
-        const { error: retryError } = await supabase
-          .from(DB_TABLES.EMPLOYEES)
-          .update(updatePayload)
-          .eq('id', id);
-        if (retryError) throw retryError;
-      }
+      throw error;
     }
   }
 }

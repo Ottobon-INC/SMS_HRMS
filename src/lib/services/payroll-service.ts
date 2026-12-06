@@ -7,10 +7,10 @@ import { computeAttendanceStats } from '../utils/attendance-stats';
 
 export function getTieredAllowances(basicSalary: number, config: PayrollConfig) {
   const tiers = config.payroll_tiers || [];
-  
+
   // Find the first tier where basicSalary falls within [minSalary, maxSalary]
   const matchedTier = tiers.find(t => basicSalary >= t.minSalary && basicSalary <= t.maxSalary);
-  
+
   if (matchedTier) {
     return {
       hra: matchedTier.hra,
@@ -18,7 +18,7 @@ export function getTieredAllowances(basicSalary: number, config: PayrollConfig) 
       ca: matchedTier.ca,
     };
   }
-  
+
   // Fallback to Tier 1 logic if no tier matches, or if tiers are empty
   return {
     hra: 2000,
@@ -29,17 +29,47 @@ export function getTieredAllowances(basicSalary: number, config: PayrollConfig) 
 
 export async function savePayslipToSupabase(empId: string, payslip: Payslip): Promise<void> {
   let totalDeductions = payslip.deductions.reduce((sum, d) => sum + d.amount, 0);
-  
+
   // Only add advanceMoneyAmount to totalDeductions if it's NOT already in the deductions array.
   // This preserves backwards compatibility with older payslips.
-  const hasAdvanceInDeductions = payslip.deductions.some(d => d.nameKey === 'advanceInstallment');
+  const hasAdvanceInDeductions = payslip.deductions.some(d => d.nameKey.startsWith('advanceInstallment'));
   if (payslip.advanceMoneyTaken && payslip.advanceMoneyAmount && !hasAdvanceInDeductions) {
     totalDeductions += payslip.advanceMoneyAmount;
   }
 
-  const netPay = Math.max(0, payslip.basicPay + 
-    payslip.allowances.reduce((sum, a) => sum + a.amount, 0) - 
+  const netPay = Math.max(0, payslip.basicPay +
+    payslip.allowances.reduce((sum, a) => sum + a.amount, 0) -
     totalDeductions);
+
+  if (typeof window !== 'undefined') {
+    const token = localStorage.getItem('hrms_auth_token');
+    if (token) {
+      try {
+        const res = await fetch('/api/hrms/payroll/payslip', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({ empId, payslip })
+        });
+        if (res.ok) {
+          return;
+        }
+        const errJson = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(errJson.error || 'Unauthorized');
+        }
+        if (res.status === 500 && errJson.details) {
+          throw new Error(errJson.error || errJson.details);
+        }
+      } catch (apiErr: any) {
+        if (apiErr?.message && !String(apiErr.message).includes('Failed to fetch')) {
+          throw apiErr;
+        }
+      }
+    }
+  }
 
   const { data: existing } = await supabase
     .from(DB_TABLES.PAYROLL)
@@ -59,7 +89,10 @@ export async function savePayslipToSupabase(empId: string, payslip: Payslip): Pr
     advance_money_amount: payslip.advanceMoneyAmount || 0,
     working_days: payslip.workingDays ?? null,
     days_present: payslip.daysPresent ?? null,
-    leaves_taken: payslip.leavesTaken ?? null
+    leaves_taken: payslip.leavesTaken ?? null,
+    is_manually_edited: Boolean(payslip.isManuallyEdited),
+    statutory_snapshot: payslip.statutorySnapshot || {},
+    custom_fields: Array.isArray(payslip.customFields) ? payslip.customFields : []
   };
 
   if (existing) {
@@ -106,6 +139,9 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
 
     const existingPayslip = (emp.payslips || []).find(p => p.month === month);
     if (existingPayslip) {
+      if (existingPayslip.isManuallyEdited) {
+        continue; // Preserve admin manual overrides during bulk runs
+      }
       const existingLop = (existingPayslip.deductions || []).find(d => d.nameKey === 'lossOfPay')?.amount ?? 0;
       const expectedLop = stats.lopDays > 0 ? Math.round(stats.lopDays * 1 * dailyPay) : 0;
       const existingAbsent = (existingPayslip.deductions || []).find(d => d.nameKey === 'absentPenalty')?.amount ?? 0;
@@ -113,7 +149,7 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
       const existingMissed = (existingPayslip.deductions || []).find(d => d.nameKey === 'missedPunchPenalty')?.amount ?? 0;
       const expectedMissed = (stats.missedPunchPenaltyHalfDays || 0) > 0 ? Math.round(stats.missedPunchPenaltyHalfDays * 0.5 * dailyPay) : 0;
 
-      const isOutOfSync = 
+      const isOutOfSync =
         existingPayslip.workingDays !== stats.workingDays ||
         existingPayslip.daysPresent !== stats.daysPresent ||
         existingPayslip.paidLeaves !== stats.paidLeaves ||
@@ -186,7 +222,16 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
       paidLeaves: stats.paidLeaves,
       lopDays: stats.lopDays,
       absentDays: stats.absentDays,
-      halfDays: stats.halfDays
+      halfDays: stats.halfDays,
+      isManuallyEdited: false,
+      customFields: existingPayslip?.customFields || [],
+      statutorySnapshot: {
+        panNo: emp.panNo || '',
+        pfUan: emp.pfUan || '',
+        esiNo: emp.esiNo || '',
+        bankDetails: emp.bankDetails,
+        customFields: emp.customPayrollFields || []
+      }
     };
 
     await savePayslipToSupabase(emp.id, payslip);

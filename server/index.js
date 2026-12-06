@@ -73,6 +73,32 @@ function verifyJwt(token, secret = JWT_SECRET) {
   return payload;
 }
 
+function requireAdmin(req, res) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
+  const payload = verifyJwt(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Authentication required' });
+    return null;
+  }
+  if (payload.role !== 'admin') {
+    res.status(403).json({ error: 'Admin privileges required' });
+    return null;
+  }
+  return payload;
+}
+
+function sanitizeCustomFields(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item, idx) => ({
+      id: String(item?.id || `cf-${Date.now()}-${idx}`),
+      label: String(item?.label || '').trim(),
+      value: String(item?.value || '').trim()
+    }))
+    .filter(item => item.label.length > 0 || item.value.length > 0);
+}
+
 // Basic health check endpoint
 app.get(['/health', '/api/health'], (req, res) => {
   res.json({
@@ -174,7 +200,8 @@ app.get(['/api/hrms/directory', '/hrms/directory'], async (req, res) => {
       { data: payroll },
       { data: advanceRequests },
       { data: locationPins },
-      { data: monthlyLeaveQuota }
+      { data: monthlyLeaveQuota },
+      { data: missedPunchRequests }
     ] = await Promise.all([
       supabase.from('sms_hrms_employees').select('*').order('id', { ascending: true }),
       supabase.from('sms_hrms_attendance').select('*'),
@@ -183,7 +210,8 @@ app.get(['/api/hrms/directory', '/hrms/directory'], async (req, res) => {
       supabase.from('sms_hrms_payroll').select('*'),
       supabase.from('sms_hrms_advance_requests').select('*'),
       supabase.from('sms_hrms_location_pins').select('*'),
-      supabase.from('sms_hrms_monthly_leave_quota').select('*')
+      supabase.from('sms_hrms_monthly_leave_quota').select('*'),
+      supabase.from('sms_hrms_missed_punch_requests').select('*')
     ]);
 
     if (empErr) console.warn('Employees query notice:', empErr);
@@ -196,7 +224,8 @@ app.get(['/api/hrms/directory', '/hrms/directory'], async (req, res) => {
       sms_hrms_payroll: payroll || [],
       sms_hrms_advance_requests: advanceRequests || [],
       sms_hrms_location_pins: locationPins || [],
-      sms_hrms_monthly_leave_quota: monthlyLeaveQuota || []
+      sms_hrms_monthly_leave_quota: monthlyLeaveQuota || [],
+      sms_hrms_missed_punch_requests: missedPunchRequests || []
     });
   } catch (err) {
     console.error('Directory fetch error:', err);
@@ -715,6 +744,145 @@ app.post(['/api/hrms/experience-letter/:employeeId', '/hrms/experience-letter/:e
   } catch (err) {
     console.error('Experience letter save error:', err);
     return res.status(500).json({ error: 'Failed to save experience letter', details: err?.message });
+  }
+});
+
+// --- PAYROLL & STATUTORY PROFILE APIS ---
+app.patch(['/api/hrms/employees/:id/payroll-profile', '/hrms/employees/:id/payroll-profile'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    const { id } = req.params;
+    const { bankDetails, panNo, pfUan, esiNo, customPayrollFields } = req.body || {};
+
+    const updatePayload = {};
+    if (bankDetails !== undefined) {
+      updatePayload.bank_details = {
+        bankName: String(bankDetails?.bankName || '').trim(),
+        accountNumber: String(bankDetails?.accountNumber || '').trim(),
+        ifsc: String(bankDetails?.ifsc || '').trim().toUpperCase(),
+        accountType: bankDetails?.accountType === 'current' ? 'current' : 'savings'
+      };
+    }
+    if (panNo !== undefined) {
+      updatePayload.pan_no = String(panNo || '').trim().toUpperCase() || null;
+    }
+    if (pfUan !== undefined) {
+      updatePayload.pf_uan = String(pfUan || '').trim() || null;
+    }
+    if (esiNo !== undefined) {
+      updatePayload.esi_no = String(esiNo || '').trim() || null;
+    }
+    if (customPayrollFields !== undefined) {
+      updatePayload.custom_payroll_fields = sanitizeCustomFields(customPayrollFields);
+    }
+
+    if (Object.keys(updatePayload).length === 0) {
+      return res.status(400).json({ error: 'No payroll profile fields provided' });
+    }
+
+    const { data, error } = await supabase
+      .from('sms_hrms_employees')
+      .update(updatePayload)
+      .eq('id', id)
+      .select('id, bank_details, pan_no, pf_uan, esi_no, custom_payroll_fields')
+      .single();
+
+    if (error) {
+      console.error('Payroll profile update error:', error);
+      return res.status(500).json({
+        error: 'Failed to save statutory & bank details. Ensure SQL migration 09_payroll_statutory_and_custom_fields.sql has been executed.',
+        details: error.message
+      });
+    }
+
+    return res.json({ success: true, employee: data });
+  } catch (err) {
+    console.error('Payroll profile endpoint error:', err);
+    return res.status(500).json({ error: 'Failed to update employee payroll profile', details: err?.message });
+  }
+});
+
+app.put(['/api/hrms/payroll/payslip', '/hrms/payroll/payslip'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    const { empId, payslip } = req.body || {};
+    if (!empId || !payslip || !payslip.month) {
+      return res.status(400).json({ error: 'empId and payslip with month are required' });
+    }
+
+    const allowances = Array.isArray(payslip.allowances)
+      ? payslip.allowances.map(a => ({ nameKey: String(a?.nameKey || '').trim(), amount: Number(a?.amount || 0) }))
+      : [];
+    const deductions = Array.isArray(payslip.deductions)
+      ? payslip.deductions.map(d => ({ nameKey: String(d?.nameKey || '').trim(), amount: Number(d?.amount || 0) }))
+      : [];
+
+    const basicPay = Number(payslip.basicPay || 0);
+    let totalDeductions = deductions.reduce((sum, d) => sum + d.amount, 0);
+    const hasAdvanceInDeductions = deductions.some(d => String(d.nameKey).startsWith('advanceInstallment'));
+    if (payslip.advanceMoneyTaken && payslip.advanceMoneyAmount && !hasAdvanceInDeductions) {
+      totalDeductions += Number(payslip.advanceMoneyAmount || 0);
+    }
+
+    const netPay = Math.max(0, basicPay + allowances.reduce((sum, a) => sum + a.amount, 0) - totalDeductions);
+
+    const payload = {
+      employee_id: empId,
+      month: payslip.month,
+      basic_pay: basicPay,
+      allowances,
+      deductions,
+      net_pay: netPay,
+      advance_money_taken: Boolean(payslip.advanceMoneyTaken),
+      advance_money_amount: Number(payslip.advanceMoneyAmount || 0),
+      working_days: payslip.workingDays ?? null,
+      days_present: payslip.daysPresent ?? null,
+      leaves_taken: payslip.leavesTaken ?? null,
+      is_manually_edited: Boolean(payslip.isManuallyEdited),
+      statutory_snapshot: payslip.statutorySnapshot || {},
+      custom_fields: sanitizeCustomFields(payslip.customFields)
+    };
+
+    const { data: existing } = await supabase
+      .from('sms_hrms_payroll')
+      .select('id')
+      .eq('employee_id', empId)
+      .eq('month', payslip.month)
+      .maybeSingle();
+
+    let result;
+    if (existing) {
+      const { data, error } = await supabase
+        .from('sms_hrms_payroll')
+        .update(payload)
+        .eq('id', existing.id)
+        .select('*')
+        .single();
+      if (error) throw error;
+      result = data;
+    } else {
+      const { data, error } = await supabase
+        .from('sms_hrms_payroll')
+        .insert([payload])
+        .select('*')
+        .single();
+      if (error) throw error;
+      result = data;
+    }
+
+    return res.json({ success: true, payslip: result });
+  } catch (err) {
+    console.error('Payslip save endpoint error:', err);
+    return res.status(500).json({
+      error: 'Failed to save payslip. Ensure SQL migration 09_payroll_statutory_and_custom_fields.sql has been executed.',
+      details: err?.message
+    });
   }
 });
 

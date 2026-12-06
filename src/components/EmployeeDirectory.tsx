@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Plus, Edit3, Trash2, ArrowLeft, Calendar, Moon, Landmark, User, Mail, IndianRupee, CalendarDays, Eye, EyeOff, Power, FileText, Printer, Save, RotateCcw, CheckCircle2, RefreshCw, Check, Sparkles, AlertCircle, X } from 'lucide-react';
-import { Language, Employee, LeaveType, ExperienceLetterData, Salutation } from '../types';
+import { Language, Employee, LeaveType, ExperienceLetterData, Salutation, CustomPayrollField } from '../types';
 import { translations } from '../translations';
 import AttendanceModule from './AttendanceModule';
 import LeaveModule from './LeaveModule';
@@ -183,6 +183,90 @@ export default function EmployeeDirectory({
   const [formBankName, setFormBankName] = useState('');
   const [formBankIfsc, setFormBankIfsc] = useState('');
   const [formBankAccountType, setFormBankAccountType] = useState<'savings' | 'current'>('savings');
+  const [formPanNo, setFormPanNo] = useState('');
+  const [formPfUan, setFormPfUan] = useState('');
+  const [formEsiNo, setFormEsiNo] = useState('');
+  const [formCustomPayrollFields, setFormCustomPayrollFields] = useState<CustomPayrollField[]>([]);
+
+  const renderBankAndStatutoryFields = () => (
+    <div className="pt-2 pb-2 mt-4 border-t border-slate-100 space-y-4">
+      <div>
+        <h4 className="text-xs font-bold text-slate-800 mb-3">{t.bankDetails || 'Bank Details'} & {t.statutoryDetails || 'Statutory Info'}</h4>
+        <div className="grid grid-cols-2 gap-4">
+          <div className="space-y-1">
+            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankName || 'Bank Name'}</label>
+            <input type="text" value={formBankName} onChange={e => setFormBankName(e.target.value)} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700" />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankAccountNo || 'Account No'}</label>
+            <input type="text" value={formBankAccountNo} onChange={e => setFormBankAccountNo(e.target.value)} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700 font-mono" />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankIfsc || 'IFSC Code'}</label>
+            <input type="text" value={formBankIfsc} onChange={e => setFormBankIfsc(e.target.value.toUpperCase())} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700 font-mono uppercase" />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankAccountType || 'Account Type'}</label>
+            <select value={formBankAccountType} onChange={e => setFormBankAccountType(e.target.value as 'savings' | 'current')} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700">
+              <option value="savings">Savings</option>
+              <option value="current">Current</option>
+            </select>
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.esiNo || 'ESI No'}</label>
+            <input type="text" value={formEsiNo} onChange={e => setFormEsiNo(e.target.value)} placeholder="e.g. 1234567890" className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700 font-mono" />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.pfUan || 'PF UAN'}</label>
+            <input type="text" value={formPfUan} onChange={e => setFormPfUan(e.target.value)} placeholder="e.g. 100123456789" className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700 font-mono" />
+          </div>
+          <div className="space-y-1 col-span-2">
+            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.panNo || 'PAN No'}</label>
+            <input type="text" maxLength={20} value={formPanNo} onChange={e => setFormPanNo(e.target.value.toUpperCase())} placeholder="e.g. ABCDE1234F" className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700 font-mono uppercase" />
+          </div>
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{t.customFieldsLabel || 'Custom Fields'}</span>
+          <button
+            type="button"
+            onClick={() => setFormCustomPayrollFields([...formCustomPayrollFields, { id: `cf-${Date.now()}`, label: '', value: '' }])}
+            className="text-[11px] font-bold text-teal-700 bg-teal-50 hover:bg-teal-100 px-2.5 py-1 rounded-lg flex items-center gap-1 cursor-pointer"
+          >
+            <Plus className="w-3 h-3" />
+            <span>{t.addCustomField || '+ Custom Field'}</span>
+          </button>
+        </div>
+        {formCustomPayrollFields.map((cf, idx) => (
+          <div key={cf.id || idx} className="flex items-center gap-2">
+            <input
+              type="text"
+              value={cf.label}
+              onChange={e => setFormCustomPayrollFields(formCustomPayrollFields.map((item, i) => i === idx ? { ...item, label: e.target.value } : item))}
+              placeholder="Label (e.g. Aadhaar)"
+              className="flex-1 min-w-0 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700"
+            />
+            <input
+              type="text"
+              value={cf.value}
+              onChange={e => setFormCustomPayrollFields(formCustomPayrollFields.map((item, i) => i === idx ? { ...item, value: e.target.value } : item))}
+              placeholder="Value"
+              className="flex-1 min-w-0 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono text-slate-700"
+            />
+            <button
+              type="button"
+              onClick={() => setFormCustomPayrollFields(formCustomPayrollFields.filter((_, i) => i !== idx))}
+              className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg cursor-pointer"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
 
   const handleOpenAdd = () => {
     setFormName('');
@@ -200,6 +284,10 @@ export default function EmployeeDirectory({
     setFormBankName('');
     setFormBankIfsc('');
     setFormBankAccountType('savings');
+    setFormPanNo('');
+    setFormPfUan('');
+    setFormEsiNo('');
+    setFormCustomPayrollFields([]);
     setShowAddModal(true);
   };
 
@@ -221,6 +309,10 @@ export default function EmployeeDirectory({
     setFormBankName(emp.bankDetails?.bankName || '');
     setFormBankIfsc(emp.bankDetails?.ifsc || '');
     setFormBankAccountType(emp.bankDetails?.accountType || 'savings');
+    setFormPanNo(emp.panNo || '');
+    setFormPfUan(emp.pfUan || '');
+    setFormEsiNo(emp.esiNo || '');
+    setFormCustomPayrollFields((emp.customPayrollFields || []).map(cf => ({ ...cf })));
     setShowEditModal(true);
   };
 
@@ -231,6 +323,10 @@ export default function EmployeeDirectory({
       alert(language === 'te' ? 'దయచేసి అన్ని వివరాలు పూరించండి' : 'Please fill all fields');
       return;
     }
+
+    const cleanedCustom = formCustomPayrollFields
+      .map(cf => ({ id: cf.id, label: cf.label.trim(), value: cf.value.trim() }))
+      .filter(cf => cf.label.length > 0 || cf.value.length > 0);
 
     try {
       await onAddEmployee({
@@ -247,11 +343,15 @@ export default function EmployeeDirectory({
         gender: formGender,
         experience: formExperience,
         bankDetails: {
-          accountNumber: formBankAccountNo,
-          bankName: formBankName,
-          ifsc: formBankIfsc,
+          accountNumber: formBankAccountNo.trim(),
+          bankName: formBankName.trim(),
+          ifsc: formBankIfsc.trim().toUpperCase(),
           accountType: formBankAccountType
-        }
+        },
+        panNo: formPanNo.trim().toUpperCase(),
+        pfUan: formPfUan.trim(),
+        esiNo: formEsiNo.trim(),
+        customPayrollFields: cleanedCustom
       });
       setShowAddModal(false);
     } catch (error: any) {
@@ -263,6 +363,9 @@ export default function EmployeeDirectory({
   const handleEditSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!formName || !formEmail || !formDesignation || !editTargetId) return;
+    const cleanedCustom = formCustomPayrollFields
+      .map(cf => ({ id: cf.id, label: cf.label.trim(), value: cf.value.trim() }))
+      .filter(cf => cf.label.length > 0 || cf.value.length > 0);
     onUpdateEmployee(editTargetId, {
       name: formName,
       email: formEmail,
@@ -276,11 +379,15 @@ export default function EmployeeDirectory({
       gender: formGender,
       experience: formExperience,
       bankDetails: {
-        accountNumber: formBankAccountNo,
-        bankName: formBankName,
-        ifsc: formBankIfsc,
+        accountNumber: formBankAccountNo.trim(),
+        bankName: formBankName.trim(),
+        ifsc: formBankIfsc.trim().toUpperCase(),
         accountType: formBankAccountType
-      }
+      },
+      panNo: formPanNo.trim().toUpperCase(),
+      pfUan: formPfUan.trim(),
+      esiNo: formEsiNo.trim(),
+      customPayrollFields: cleanedCustom
     });
     setShowEditModal(false);
   };
@@ -524,8 +631,13 @@ export default function EmployeeDirectory({
                 employeeJoiningDate={activeEmployee.joiningDate}
                 employeeExperience={activeEmployee.experience}
                 employeeBankDetails={activeEmployee.bankDetails}
+                employeePanNo={activeEmployee.panNo}
+                employeePfUan={activeEmployee.pfUan}
+                employeeEsiNo={activeEmployee.esiNo}
+                employeeCustomFields={activeEmployee.customPayrollFields}
                 onUpdatePayslip={(payslip) => onUpdatePayslip(activeEmployee.id, payslip)}
                 onUpdateBankDetails={(bankDetails) => onUpdateEmployee(activeEmployee.id, { bankDetails })}
+                onUpdatePayrollProfile={(updates) => onUpdateEmployee(activeEmployee.id, updates)}
                 attendanceRecords={activeEmployee.attendanceRecords || []}
                 leaveRequests={activeEmployee.leaveRequests || []}
                 missedPunchRequests={activeEmployee.missedPunchRequests || []}
@@ -1435,30 +1547,7 @@ export default function EmployeeDirectory({
                   />
                 </div>
 
-                <div className="pt-2 pb-2 mt-4 border-t border-slate-100">
-                  <h4 className="text-xs font-bold text-slate-800 mb-3">{t.bankDetails || 'Bank Details'}</h4>
-                  <div className="grid grid-cols-2 gap-4 mb-4">
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankName || 'Bank Name'}</label>
-                      <input type="text" value={formBankName} onChange={e => setFormBankName(e.target.value)} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700" />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankAccountNo || 'Account No'}</label>
-                      <input type="text" value={formBankAccountNo} onChange={e => setFormBankAccountNo(e.target.value)} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700 font-mono" />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankIfsc || 'IFSC Code'}</label>
-                      <input type="text" value={formBankIfsc} onChange={e => setFormBankIfsc(e.target.value)} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700 font-mono" />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankAccountType || 'Account Type'}</label>
-                      <select value={formBankAccountType} onChange={e => setFormBankAccountType(e.target.value as 'savings' | 'current')} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700">
-                        <option value="savings">Savings</option>
-                        <option value="current">Current</option>
-                      </select>
-                    </div>
-                  </div>
-                </div>
+                {renderBankAndStatutoryFields()}
 
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-1">
@@ -1663,30 +1752,7 @@ export default function EmployeeDirectory({
                   />
                 </div>
 
-                <div className="pt-2 pb-2 mt-4 border-t border-slate-100">
-                  <h4 className="text-xs font-bold text-slate-800 mb-3">{t.bankDetails || 'Bank Details'}</h4>
-                  <div className="grid grid-cols-2 gap-4 mb-4">
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankName || 'Bank Name'}</label>
-                      <input type="text" value={formBankName} onChange={e => setFormBankName(e.target.value)} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700" />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankAccountNo || 'Account No'}</label>
-                      <input type="text" value={formBankAccountNo} onChange={e => setFormBankAccountNo(e.target.value)} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700 font-mono" />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankIfsc || 'IFSC Code'}</label>
-                      <input type="text" value={formBankIfsc} onChange={e => setFormBankIfsc(e.target.value)} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700 font-mono" />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t.bankAccountType || 'Account Type'}</label>
-                      <select value={formBankAccountType} onChange={e => setFormBankAccountType(e.target.value as 'savings' | 'current')} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700">
-                        <option value="savings">Savings</option>
-                        <option value="current">Current</option>
-                      </select>
-                    </div>
-                  </div>
-                </div>
+                {renderBankAndStatutoryFields()}
 
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-1">

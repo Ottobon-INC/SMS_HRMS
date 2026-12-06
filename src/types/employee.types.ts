@@ -12,6 +12,12 @@ export interface BankDetails {
   accountType?: 'savings' | 'current';
 }
 
+export interface CustomPayrollField {
+  id: string;
+  label: string;
+  value: string;
+}
+
 export interface Employee {
   id: string;
   name: string;
@@ -37,5 +43,9 @@ export interface Employee {
   locationPins?: LocationPin[];
   shifts?: DutyRosterShift[];
   bankDetails?: BankDetails;
+  panNo?: string;
+  pfUan?: string;
+  esiNo?: string;
+  customPayrollFields?: CustomPayrollField[];
   missedPunchRequests?: MissedPunchRequest[];
 }

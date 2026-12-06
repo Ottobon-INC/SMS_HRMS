@@ -1,11 +1,21 @@
+import type { BankDetails, CustomPayrollField } from './employee.types';
+
 export interface Allowance {
-  nameKey: string; // translation key or plain string
+  nameKey: string; // translation key or plain/custom label
   amount: number;
 }
 
 export interface Deduction {
-  nameKey: string; // translation key or plain string
+  nameKey: string; // translation key or plain/custom label
   amount: number;
+}
+
+export interface StatutorySnapshot {
+  panNo?: string;
+  pfUan?: string;
+  esiNo?: string;
+  bankDetails?: BankDetails;
+  customFields?: CustomPayrollField[];
 }
 
 export interface Payslip {
@@ -23,6 +33,9 @@ export interface Payslip {
   lopDays?: number;
   absentDays?: number;
   halfDays?: number;
+  isManuallyEdited?: boolean;
+  customFields?: CustomPayrollField[];
+  statutorySnapshot?: StatutorySnapshot;
 }
 
 export interface InvoiceItem {

@@ -38,7 +38,8 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
     attendanceRecords: AttendanceRecord[],
     leaveRequests: LeaveRequest[],
     joiningDate?: string,
-    missedPunchRequests?: import('../types').MissedPunchRequest[]
+    missedPunchRequests?: import('../types').MissedPunchRequest[],
+    statutorySnapshot?: import('../types').StatutorySnapshot
   ) => {
     if (isLocalMode) {
       alert("Payslip updates require an online database connection.");
@@ -113,7 +114,7 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
     }
 
     const payslip: Payslip = {
-      id: `PS-${month}-${empId.slice(-3)}`,
+      id: `PS-${empId}-${month}`,
       month,
       basicPay,
       allowances: [
@@ -130,7 +131,10 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
       paidLeaves: stats.paidLeaves,
       lopDays: stats.lopDays,
       absentDays: stats.absentDays,
-      halfDays: stats.halfDays
+      halfDays: stats.halfDays,
+      isManuallyEdited: false,
+      customFields: [],
+      statutorySnapshot
     };
 
     await payrollService.savePayslipToSupabase(empId, payslip);

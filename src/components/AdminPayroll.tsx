@@ -9,9 +9,9 @@ interface AdminPayrollProps {
   language: 'en' | 'te';
   employees: Employee[];
   onRunBulkPayroll: (month: string) => void;
-  onGenerateSinglePayslip: (employeeId: string, month: string, basicPay: number, hasExisting: boolean, approvedAdvances: { id: string, amount: number }[], attendanceRecords: any[], leaveRequests: any[], joiningDate?: string, missedPunchRequests?: any[]) => void;
-  onUpdatePayslip: (employeeId: string, updatedSlip: Payslip) => void;
-  onUpdateEmployee?: (employeeId: string, updates: Partial<Employee>) => void;
+  onGenerateSinglePayslip: (employeeId: string, month: string, basicPay: number, hasExisting: boolean, approvedAdvances: { id: string, amount: number }[], attendanceRecords: any[], leaveRequests: any[], joiningDate?: string, missedPunchRequests?: any[], statutorySnapshot?: import('../types').StatutorySnapshot) => void;
+  onUpdatePayslip: (employeeId: string, updatedSlip: Payslip) => void | Promise<void>;
+  onUpdateEmployee?: (employeeId: string, updates: Partial<Employee>) => void | Promise<void>;
 }
 
 export default function AdminPayroll({
@@ -28,7 +28,7 @@ export default function AdminPayroll({
   const [payrollMonth, setPayrollMonth] = useState(monthOptions[0] || currentMonthStr);
   const [singlePayrollMonth, setSinglePayrollMonth] = useState(monthOptions[0] || currentMonthStr);
   const [selectedEmpId, setSelectedEmpId] = useState<string>('');
-  
+
   // Notice Banner state
   const [showNotification, setShowNotification] = useState<string | null>(null);
 
@@ -41,8 +41,8 @@ export default function AdminPayroll({
     try {
       await onRunBulkPayroll(payrollMonth);
       setShowNotification(
-        language === 'te' 
-          ? `${payrollMonth} నెలకు సిబ్బంది అందరికీ జీతాలు విజయవంతంగా రన్ చేయబడ్డాయి!` 
+        language === 'te'
+          ? `${payrollMonth} నెలకు సిబ్బంది అందరికీ జీతాలు విజయవంతంగా రన్ చేయబడ్డాయి!`
           : `Successfully processed monthly payroll run for all employees for ${payrollMonth}!`
       );
     } catch (err: any) {
@@ -60,15 +60,17 @@ export default function AdminPayroll({
     try {
       await onUpdatePayslip(activeEmployee.id, updatedSlip);
       setShowNotification(
-        language === 'te' 
-          ? `జీతం రశీదు విజయవంతంగా సవరించబడింది!` 
+        language === 'te'
+          ? `జీతం రశీదు విజయవంతంగా సవరించబడింది!`
           : `Payslip updated successfully!`
       );
-    } catch (error) {
+      setTimeout(() => setShowNotification(null), 3000);
+    } catch (error: any) {
       console.error(error);
-      setShowNotification("Error saving payslip. Check console for details.");
+      setShowNotification(`Error: ${error?.message || "Failed to save payslip."}`);
+      setTimeout(() => setShowNotification(null), 6000);
+      throw error;
     }
-    setTimeout(() => setShowNotification(null), 3000);
   };
 
   const localizedText = {
@@ -100,7 +102,7 @@ export default function AdminPayroll({
 
   return (
     <div id="admin-payroll-root" className="space-y-6 animate-fadeIn">
-      
+
       {/* 1. Header */}
       <div className="bg-white rounded-[32px] p-6 border border-slate-100 shadow-sm print:hidden">
         <h2 className="text-xl font-bold font-display text-slate-800">
@@ -207,7 +209,7 @@ export default function AdminPayroll({
                   {language === 'te' ? 'ఇంకా సృష్టించబడని నెలల కోసం.' : 'For months that have not been generated yet.'}
                 </p>
               </div>
-              
+
               <select
                 value={singlePayrollMonth}
                 onChange={(e) => setSinglePayrollMonth(e.target.value)}
@@ -229,7 +231,24 @@ export default function AdminPayroll({
                   try {
                     const hasExisting = (activeEmployee.payslips || []).some(p => p.month === singlePayrollMonth);
                     const approvedAdvances = activeEmployee.advanceRequests?.filter(a => a.status === 'approved') || [];
-                    await onGenerateSinglePayslip(activeEmployee.id, singlePayrollMonth, activeEmployee.basicSalary, hasExisting, approvedAdvances, activeEmployee.attendanceRecords || [], activeEmployee.leaveRequests || [], activeEmployee.joiningDate, activeEmployee.missedPunchRequests || []);
+                    await onGenerateSinglePayslip(
+                      activeEmployee.id,
+                      singlePayrollMonth,
+                      activeEmployee.basicSalary,
+                      hasExisting,
+                      approvedAdvances,
+                      activeEmployee.attendanceRecords || [],
+                      activeEmployee.leaveRequests || [],
+                      activeEmployee.joiningDate,
+                      activeEmployee.missedPunchRequests || [],
+                      {
+                        panNo: activeEmployee.panNo || '',
+                        pfUan: activeEmployee.pfUan || '',
+                        esiNo: activeEmployee.esiNo || '',
+                        bankDetails: activeEmployee.bankDetails,
+                        customFields: activeEmployee.customPayrollFields || []
+                      }
+                    );
                     setShowNotification(language === 'te' ? 'సాలరీ స్లిప్ సృష్టించబడింది!' : 'Successfully generated individual payslip!');
                   } catch (err: any) {
                     console.error("Payslip Generation Error:", err);
@@ -241,13 +260,13 @@ export default function AdminPayroll({
               >
                 <Plus className="w-4 h-4 shrink-0" />
                 <span className="whitespace-nowrap">
-                  {(activeEmployee.payslips || []).some(p => p.month === singlePayrollMonth) 
-                    ? (language === 'te' ? 'మళ్లీ సృష్టించండి' : 'Regenerate Payslip') 
+                  {(activeEmployee.payslips || []).some(p => p.month === singlePayrollMonth)
+                    ? (language === 'te' ? 'మళ్లీ సృష్టించండి' : 'Regenerate Payslip')
                     : localizedText.btnGenerateSingle}
                 </span>
               </button>
             </div>
-            
+
             {(activeEmployee.payslips || []).length > 0 && (
               <div className="p-1 bg-slate-50/50 rounded-2xl border border-slate-100">
                 <PayrollModule
@@ -260,8 +279,13 @@ export default function AdminPayroll({
                   employeeJoiningDate={activeEmployee.joiningDate}
                   employeeExperience={activeEmployee.experience}
                   employeeBankDetails={activeEmployee.bankDetails}
+                  employeePanNo={activeEmployee.panNo}
+                  employeePfUan={activeEmployee.pfUan}
+                  employeeEsiNo={activeEmployee.esiNo}
+                  employeeCustomFields={activeEmployee.customPayrollFields}
                   onUpdatePayslip={handleUpdatePayslip}
                   onUpdateBankDetails={(bankDetails) => onUpdateEmployee?.(activeEmployee.id, { bankDetails })}
+                  onUpdatePayrollProfile={(updates) => onUpdateEmployee?.(activeEmployee.id, updates)}
                   attendanceRecords={activeEmployee.attendanceRecords || []}
                   leaveRequests={activeEmployee.leaveRequests || []}
                   missedPunchRequests={activeEmployee.missedPunchRequests || []}
