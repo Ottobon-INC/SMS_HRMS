@@ -323,7 +323,8 @@ export default function PayrollModule({
       pfUan: cleanedPfUan,
       esiNo: cleanedEsiNo,
       bankDetails: cleanedBank,
-      customFields: cleanedCustomFields
+      customFields: cleanedCustomFields,
+      advanceDetails: draftAdvanceTaken ? activeSlip.statutorySnapshot?.advanceDetails : []
     };
 
     setIsSaving(true);
@@ -582,9 +583,17 @@ export default function PayrollModule({
                     <div key={i} className="flex justify-between p-2">
                       <span>
                         {d.nameKey === 'advanceInstallment' || d.nameKey === 'advanceInstallment_salary'
-                          ? (language === 'te' ? 'జీతం అడ్వాన్స్ వాయిదా' : 'Salary Advance Installment')
+                          ? (() => {
+                              const det = activeSlip.statutorySnapshot?.advanceDetails?.find(a => a.advanceType !== 'medical' && a.monthlyCut === d.amount);
+                              const baseLabel = language === 'te' ? 'జీతం అడ్వాన్స్ వాయిదా' : 'Salary Advance EMI';
+                              return det ? `${baseLabel} (${det.installmentNumber}/${det.repaymentMonths})` : baseLabel;
+                            })()
                           : d.nameKey === 'advanceInstallment_medical'
-                          ? (language === 'te' ? 'మెడికల్ ఎమర్జెన్సీ వాయిదా' : 'Medical Advance Installment')
+                          ? (() => {
+                              const det = activeSlip.statutorySnapshot?.advanceDetails?.find(a => a.advanceType === 'medical' && a.monthlyCut === d.amount);
+                              const baseLabel = language === 'te' ? 'మెడికల్ ఎమర్జెన్సీ వాయిదా' : 'Medical Advance EMI';
+                              return det ? `${baseLabel} (${det.installmentNumber}/${det.repaymentMonths})` : baseLabel;
+                            })()
                           : d.nameKey === 'lossOfPay'
                           ? (language === 'te' ? 'లాస్ ఆఫ్ పే (LOP)' : 'Loss of Pay (LOP)')
                           : d.nameKey === 'absentPenalty'
@@ -622,6 +631,70 @@ export default function PayrollModule({
                 <span>Net Salary:</span><span>Rs. {netPay.toLocaleString('en-IN')}</span>
               </div>
             </div>
+
+            {/* 6b. Advance EMI Breakdown (Taken / Basic Cut / Paid / Remaining) */}
+            {((activeSlip.statutorySnapshot?.advanceDetails?.length ?? 0) > 0 || (activeSlip.advanceMoneyTaken && (activeSlip.advanceMoneyAmount || 0) > 0)) && (
+              <div className="border border-black mb-6 text-xs">
+                <div className="bg-gray-100 border-b border-black px-3 py-1.5 font-bold uppercase tracking-wider flex justify-between items-center">
+                  <span>{language === 'te' ? 'అడ్వాన్స్ EMI & బేసిక్ పే వివరాలు' : 'Salary Advance EMI & Basic Pay Breakdown'}</span>
+                  <span>
+                    Total EMI Cut: Rs. {advanceAmount.toLocaleString('en-IN')}
+                  </span>
+                </div>
+                {(activeSlip.statutorySnapshot?.advanceDetails?.length ?? 0) > 0 ? (
+                  <div className="divide-y divide-gray-300">
+                    {activeSlip.statutorySnapshot!.advanceDetails!.map((adv, idx) => (
+                      <div key={adv.advanceId || idx} className="p-2.5 grid grid-cols-2 sm:grid-cols-5 gap-2">
+                        <div>
+                          <span className="text-[10px] text-gray-500 block uppercase">Type & Taken</span>
+                          <span className="font-bold">
+                            {adv.advanceType === 'medical' ? 'Medical' : 'Salary'}: Rs. {adv.totalAmount.toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-gray-500 block uppercase">EMI Plan</span>
+                          <span className="font-bold">
+                            EMI {adv.installmentNumber} / {adv.repaymentMonths} {adv.repaymentMonths === 1 ? 'Month' : 'Months'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-gray-500 block uppercase">Cut from Basic</span>
+                          <span className="font-bold">
+                            Rs. {(adv.basicPayBeforeCut ?? activeSlip.basicPay).toLocaleString('en-IN')} − Rs. {adv.monthlyCut.toLocaleString('en-IN')} = Rs. {(adv.basicPayAfterCut ?? Math.max(0, activeSlip.basicPay - adv.monthlyCut)).toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-gray-500 block uppercase">Total Given / Paid</span>
+                          <span className="font-bold text-emerald-700">
+                            Rs. {adv.totalPaidAfterThisMonth.toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-gray-500 block uppercase">Remaining Balance</span>
+                          <span className={`font-bold ${adv.remainingBalanceAfterThisMonth > 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                            {adv.remainingBalanceAfterThisMonth > 0
+                              ? `Rs. ${adv.remainingBalanceAfterThisMonth.toLocaleString('en-IN')}`
+                              : 'Cleared (Rs. 0)'}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="p-2.5 flex flex-wrap justify-between gap-2">
+                    <span>
+                      Basic Salary: <strong>Rs. {activeSlip.basicPay.toLocaleString('en-IN')}</strong>
+                    </span>
+                    <span>
+                      Advance EMI Cut: <strong>- Rs. {(activeSlip.advanceMoneyAmount || 0).toLocaleString('en-IN')}</strong>
+                    </span>
+                    <span>
+                      Basic After Advance Cut: <strong>Rs. {Math.max(0, activeSlip.basicPay - (activeSlip.advanceMoneyAmount || 0)).toLocaleString('en-IN')}</strong>
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* 7. In Words */}
             <div className="text-sm mb-12">

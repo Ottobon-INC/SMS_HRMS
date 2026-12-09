@@ -17,6 +17,31 @@ export interface DutyRosterShift {
   shiftEnd: string; // HH:MM
   shiftLabel?: string;
   notes?: string;
+  colorClass?: string;
   isPublished: boolean;
   isOvernight?: boolean;
+}
+
+export interface BulkAssignRosterRequest {
+  employeeIds: string[];
+  fromDate: string;
+  toDate: string;
+  daysOfWeek?: number[]; // 0=Sun..6=Sat
+  shift: {
+    shiftStart: string;
+    shiftEnd: string;
+    shiftLabel: string;
+    notes?: string;
+    colorClass?: string;
+    isOvernight?: boolean;
+    isPublished?: boolean;
+  };
+  mode?: 'overwrite' | 'fill_empty';
+  skipApprovedLeaves?: boolean;
+}
+
+export interface BulkAssignRosterResult {
+  assignedCount: number;
+  skippedCount: number;
+  shifts: DutyRosterShift[];
 }

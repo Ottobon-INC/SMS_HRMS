@@ -1,15 +1,15 @@
 import React, { useState } from 'react';
 import { Landmark, Play, CheckCircle2, User, HelpCircle, DollarSign, Plus } from 'lucide-react';
-import { Language, Employee, Payslip } from '../types';
+import { Language, Employee, Payslip, AdvanceRequest } from '../types';
 import { translations } from '../translations';
 import PayrollModule from './PayrollModule';
-import { generateMonthOptions, formatMonth } from '../lib/utils';
+import { generateMonthOptions, formatMonth, getIstMonthStr } from '../lib/utils';
 
 interface AdminPayrollProps {
   language: 'en' | 'te';
   employees: Employee[];
   onRunBulkPayroll: (month: string) => void;
-  onGenerateSinglePayslip: (employeeId: string, month: string, basicPay: number, hasExisting: boolean, approvedAdvances: { id: string, amount: number }[], attendanceRecords: any[], leaveRequests: any[], joiningDate?: string, missedPunchRequests?: any[], statutorySnapshot?: import('../types').StatutorySnapshot) => void;
+  onGenerateSinglePayslip: (employeeId: string, month: string, basicPay: number, hasExisting: boolean, approvedAdvances: AdvanceRequest[], attendanceRecords: any[], leaveRequests: any[], joiningDate?: string, missedPunchRequests?: any[], statutorySnapshot?: import('../types').StatutorySnapshot, existingPayslip?: Payslip) => void | Promise<void>;
   onUpdatePayslip: (employeeId: string, updatedSlip: Payslip) => void | Promise<void>;
   onUpdateEmployee?: (employeeId: string, updates: Partial<Employee>) => void | Promise<void>;
 }
@@ -24,7 +24,7 @@ export default function AdminPayroll({
 }: AdminPayrollProps) {
   const t = translations[language];
   const monthOptions = generateMonthOptions(2018, 1);
-  const currentMonthStr = new Date().toISOString().substring(0, 7);
+  const currentMonthStr = getIstMonthStr();
   const [payrollMonth, setPayrollMonth] = useState(monthOptions[0] || currentMonthStr);
   const [singlePayrollMonth, setSinglePayrollMonth] = useState(monthOptions[0] || currentMonthStr);
   const [selectedEmpId, setSelectedEmpId] = useState<string>('');
@@ -229,14 +229,14 @@ export default function AdminPayroll({
                 // Removed disabled check to allow manual overrides
                 onClick={async () => {
                   try {
-                    const hasExisting = (activeEmployee.payslips || []).some(p => p.month === singlePayrollMonth);
-                    const approvedAdvances = activeEmployee.advanceRequests?.filter(a => a.status === 'approved') || [];
+                    const existingSlip = (activeEmployee.payslips || []).find(p => p.month === singlePayrollMonth);
+                    const hasExisting = Boolean(existingSlip);
                     await onGenerateSinglePayslip(
                       activeEmployee.id,
                       singlePayrollMonth,
                       activeEmployee.basicSalary,
                       hasExisting,
-                      approvedAdvances,
+                      activeEmployee.advanceRequests || [],
                       activeEmployee.attendanceRecords || [],
                       activeEmployee.leaveRequests || [],
                       activeEmployee.joiningDate,
@@ -247,7 +247,8 @@ export default function AdminPayroll({
                         esiNo: activeEmployee.esiNo || '',
                         bankDetails: activeEmployee.bankDetails,
                         customFields: activeEmployee.customPayrollFields || []
-                      }
+                      },
+                      existingSlip
                     );
                     setShowNotification(language === 'te' ? 'సాలరీ స్లిప్ సృష్టించబడింది!' : 'Successfully generated individual payslip!');
                   } catch (err: any) {

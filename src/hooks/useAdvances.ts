@@ -1,8 +1,15 @@
 import * as advanceService from '../lib/services/advance-service';
-import { RepaymentTimeline } from '../types';
+import type { AdminCreateAdvanceInput, UpdateAdvancePaymentInput } from '../lib/services/advance-service';
+import { AdvanceType, RepaymentTimeline } from '../types';
 
 export function useAdvances(isLocalMode: boolean, loadData: () => Promise<void>) {
-  const submitAdvance = async (empId: string, amount: number, reason: string, repaymentMonths: RepaymentTimeline = 2, type: import('../types').AdvanceType = 'salary') => {
+  const submitAdvance = async (
+    empId: string,
+    amount: number,
+    reason: string,
+    repaymentMonths: RepaymentTimeline = 1,
+    type: AdvanceType = 'salary'
+  ) => {
     if (isLocalMode) {
       alert("Advance requests require an online database connection.");
       return;
@@ -11,28 +18,47 @@ export function useAdvances(isLocalMode: boolean, loadData: () => Promise<void>)
     await loadData();
   };
 
-
-  const approveAdvance = async (requestId: string) => {
+  const approveAdvance = async (requestId: string, repaymentMonths?: RepaymentTimeline, adminNote?: string) => {
     if (isLocalMode) {
       alert("Advance approvals require an online database connection.");
       return;
     }
-    await advanceService.approveAdvance(requestId);
+    await advanceService.approveAdvance(requestId, repaymentMonths, adminNote);
     await loadData();
   };
 
-  const rejectAdvance = async (requestId: string) => {
+  const rejectAdvance = async (requestId: string, adminNote?: string) => {
     if (isLocalMode) {
       alert("Advance rejections require an online database connection.");
       return;
     }
-    await advanceService.rejectAdvance(requestId);
+    await advanceService.rejectAdvance(requestId, adminNote);
+    await loadData();
+  };
+
+  const createAdminAdvance = async (input: AdminCreateAdvanceInput) => {
+    if (isLocalMode) {
+      alert("Advance creation requires an online database connection.");
+      return;
+    }
+    await advanceService.createAdminAdvance(input);
+    await loadData();
+  };
+
+  const updateAdvancePayment = async (requestId: string, updates: UpdateAdvancePaymentInput) => {
+    if (isLocalMode) {
+      alert("Advance updates require an online database connection.");
+      return;
+    }
+    await advanceService.updateAdvancePayment(requestId, updates);
     await loadData();
   };
 
   return {
     submitAdvance,
     approveAdvance,
-    rejectAdvance
+    rejectAdvance,
+    createAdminAdvance,
+    updateAdvancePayment
   };
 }

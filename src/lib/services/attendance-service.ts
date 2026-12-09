@@ -8,29 +8,36 @@ function getAuthHeader(): Record<string, string> {
 }
 
 export async function autoPunchOutExpiredSessions(empId: string): Promise<void> {
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = new Date().toLocaleDateString('en-CA');
 
   try {
-    // 1. Find unclosed sessions older than today (or exceeding the 24-hr shift cycle)
+    // 1. Find unclosed sessions WITH an actual check_in_time older than today
     const { data: openSessions, error: openErr } = await supabase
       .from(DB_TABLES.ATTENDANCE)
       .select('id, date, status, check_in_time, check_out_time, punch_note')
       .eq('employee_id', empId)
+      .not('check_in_time', 'is', null)
       .is('check_out_time', null)
       .lt('date', todayStr)
       .order('date', { ascending: true });
 
     if (!openErr && openSessions && openSessions.length > 0) {
       for (const session of openSessions) {
+        const stLower = String(session.status || '').toLowerCase();
+        if (stLower === 'leave' || stLower === 'weekoff' || stLower === 'absent') continue;
+
         const sessionDate = session.date;
         const monthStr = sessionDate.slice(0, 7);
+        const [my, mm] = monthStr.split('-').map(Number);
+        const monthEnd = `${monthStr}-${String(new Date(my, mm, 0).getDate()).padStart(2, '0')}`;
 
         // Count previous auto punch-outs in this month for this employee
         const { data: monthRecords } = await supabase
           .from(DB_TABLES.ATTENDANCE)
           .select('id, punch_note, status')
           .eq('employee_id', empId)
-          .like('date', `${monthStr}%`);
+          .gte('date', `${monthStr}-01`)
+          .lte('date', monthEnd);
 
         let priorAutoPunches = 0;
         if (monthRecords) {
@@ -46,7 +53,8 @@ export async function autoPunchOutExpiredSessions(empId: string): Promise<void> 
           .select('id')
           .eq('employee_id', empId)
           .eq('status', 'approved')
-          .like('missed_date', `${monthStr}%`);
+          .gte('missed_date', `${monthStr}-01`)
+          .lte('missed_date', monthEnd);
 
         const priorApproved = approvedReqs ? approvedReqs.length : 0;
         const totalPriorMissed = priorAutoPunches + priorApproved;

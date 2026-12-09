@@ -72,8 +72,24 @@ interface AppRouterProps {
   onRejectLeave: (reqId: string, note?: string) => Promise<void>;
   onDeleteLeave?: (reqId: string, empId?: string) => Promise<void>;
   onSubmitAdvance: (empId: string, amount: number, reason: string, repaymentMonths?: RepaymentTimeline, type?: AdvanceType) => Promise<void>;
-  onApproveAdvance: (advId: string) => Promise<void>;
-  onRejectAdvance: (advId: string) => Promise<void>;
+  onApproveAdvance: (advId: string, repaymentMonths?: RepaymentTimeline, adminNote?: string) => Promise<void>;
+  onRejectAdvance: (advId: string, adminNote?: string) => Promise<void>;
+  onCreateAdminAdvance?: (input: {
+    empId: string;
+    amount: number;
+    repaymentMonths: RepaymentTimeline;
+    advanceType: AdvanceType;
+    paidAmount?: number;
+    reason?: string;
+    adminNote?: string;
+    addedBy?: string;
+  }) => Promise<void>;
+  onUpdateAdvancePayment?: (advId: string, updates: {
+    paidAmount?: number;
+    repaymentMonths?: RepaymentTimeline;
+    adminNote?: string;
+    markCleared?: boolean;
+  }) => Promise<void>;
   onAddEmployee: (emp: any) => Promise<void>;
   onUpdateEmployee: (id: string, fields: Partial<Employee>) => Promise<void>;
   onDeleteEmployee: (id: string) => Promise<void>;
@@ -107,6 +123,8 @@ export const AppRouter: React.FC<AppRouterProps> = ({
   onSubmitAdvance,
   onApproveAdvance,
   onRejectAdvance,
+  onCreateAdminAdvance,
+  onUpdateAdvancePayment,
   onAddEmployee,
   onUpdateEmployee,
   onDeleteEmployee,
@@ -296,8 +314,11 @@ export const AppRouter: React.FC<AppRouterProps> = ({
         <AdminAdvanceApprovals
           language={language}
           employees={employees}
+          adminId={currentUser.id}
           onApprove={onApproveAdvance}
           onReject={onRejectAdvance}
+          onCreateAdvance={onCreateAdminAdvance}
+          onUpdatePayment={onUpdateAdvancePayment}
         />
       );
     case 'adminPayroll':

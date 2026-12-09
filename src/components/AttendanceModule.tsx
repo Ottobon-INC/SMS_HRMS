@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Calendar, ChevronLeft, ChevronRight, CheckCircle, AlertTriangle, XCircle, Moon, HelpCircle } from 'lucide-react';
+import { Calendar, ChevronLeft, ChevronRight, CheckCircle, AlertTriangle, XCircle, Moon, HelpCircle, FileWarning } from 'lucide-react';
 import { Language, AttendanceRecord, AttendanceStatus } from '../types';
 import { translations } from '../translations';
+import { hasMispunchMarker } from '../lib/utils/attendance-mispunch';
 
 interface AttendanceModuleProps {
   language: Language;
@@ -34,12 +35,25 @@ export default function AttendanceModule({ language, attendanceRecords }: Attend
     setCurrentDate(prev => new Date(prev.getFullYear(), prev.getMonth() + 1, 1));
   };
 
-  // Filter records for the selected month/year
+  // Filter records for the selected month/year (deduplicate by date preserving richest mispunch state)
+  const monthPrefix = `${currentYear}-${(currentMonth + 1) < 10 ? '0' + (currentMonth + 1) : (currentMonth + 1)}`;
+  const monthRecordsByDate = new Map<string, AttendanceRecord>();
+  attendanceRecords.forEach(r => {
+    if (!r.date || !r.date.startsWith(monthPrefix)) return;
+    const isMispunch =
+      (r.status || '').toLowerCase() === 'mispunch' ||
+      (hasMispunchMarker(r.punchNote) && !['leave', 'weekoff', 'absent'].includes((r.status || '').toLowerCase()));
+    const normalized: AttendanceRecord = isMispunch ? { ...r, status: 'mispunch' } : r;
+    const existing = monthRecordsByDate.get(r.date);
+    if (!existing || normalized.status === 'mispunch') {
+      monthRecordsByDate.set(r.date, normalized);
+    }
+  });
+
   const getRecordForDay = (dayNum: number): AttendanceRecord | undefined => {
     const formattedDay = dayNum < 10 ? '0' + dayNum : dayNum;
-    const formattedMonth = (currentMonth + 1) < 10 ? '0' + (currentMonth + 1) : (currentMonth + 1);
-    const dateStr = `${currentYear}-${formattedMonth}-${formattedDay}`;
-    return attendanceRecords.find(r => r.date === dateStr);
+    const dateStr = `${monthPrefix}-${formattedDay}`;
+    return monthRecordsByDate.get(dateStr);
   };
 
   // Total days in the selected month
@@ -48,13 +62,11 @@ export default function AttendanceModule({ language, attendanceRecords }: Attend
   const firstDayOfWeek = new Date(currentYear, currentMonth, 1).getDay();
 
   // Statistics for this month
-  const filteredRecords = attendanceRecords.filter(r => {
-    const [yr, mn] = r.date.split('-').map(Number);
-    return yr === currentYear && (mn - 1) === currentMonth;
-  });
+  const filteredRecords = Array.from(monthRecordsByDate.values());
 
   const stats = {
     present: filteredRecords.filter(r => r.status === 'present').length,
+    mispunch: filteredRecords.filter(r => r.status === 'mispunch').length,
     absent: filteredRecords.filter(r => r.status === 'absent').length,
     halfDay: filteredRecords.filter(r => r.status === 'half-day').length,
     leave: filteredRecords.filter(r => r.status === 'leave').length,
@@ -102,6 +114,12 @@ export default function AttendanceModule({ language, attendanceRecords }: Attend
           bg: 'bg-indigo-50 text-indigo-700 border-indigo-100 hover:bg-indigo-100',
           dot: 'bg-indigo-500',
           label: t.statusLeave
+        };
+      case 'mispunch':
+        return {
+          bg: 'bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100',
+          dot: 'bg-purple-500',
+          label: language === 'te' ? 'మిస్‌పంచ్ (Mispunch)' : 'Mispunch'
         };
       case 'holiday':
         return {
@@ -152,8 +170,8 @@ export default function AttendanceModule({ language, attendanceRecords }: Attend
           </div>
         </div>
 
-        {/* 4 Summary Cards */}
-        <div id="stats-dashboard-grid" className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        {/* 5 Summary Cards */}
+        <div id="stats-dashboard-grid" className="grid grid-cols-2 lg:grid-cols-5 gap-4">
           <div className="bg-emerald-50/40 border border-emerald-50 rounded-2xl p-4 flex items-center gap-3">
             <div className="bg-emerald-100 text-emerald-700 p-2.5 rounded-xl">
               <CheckCircle className="w-5 h-5" />
@@ -161,6 +179,18 @@ export default function AttendanceModule({ language, attendanceRecords }: Attend
             <div>
               <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">{t.summaryPresent}</span>
               <span className="text-2xl font-black font-mono text-emerald-800">{stats.present}</span>
+            </div>
+          </div>
+
+          <div className="bg-purple-50/50 border border-purple-100 rounded-2xl p-4 flex items-center gap-3">
+            <div className="bg-purple-100 text-purple-700 p-2.5 rounded-xl">
+              <FileWarning className="w-5 h-5" />
+            </div>
+            <div>
+              <span className="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">
+                {language === 'te' ? 'మిస్‌పంచ్‌లు' : 'Mispunches'}
+              </span>
+              <span className="text-2xl font-black font-mono text-purple-800">{stats.mispunch}</span>
             </div>
           </div>
 
@@ -222,6 +252,10 @@ export default function AttendanceModule({ language, attendanceRecords }: Attend
           <div className="flex items-center gap-1.5">
             <span className="inline-block w-2.5 h-2.5 rounded-full bg-indigo-500" />
             <span>{t.statusLeave}</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="inline-block w-2.5 h-2.5 rounded-full bg-purple-500" />
+            <span>{language === 'te' ? 'మిస్‌పంచ్ (Mispunch)' : 'Mispunch'}</span>
           </div>
           <div className="flex items-center gap-1.5">
             <span className="inline-block w-2.5 h-2.5 rounded-full bg-slate-400" />

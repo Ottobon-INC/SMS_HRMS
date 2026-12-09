@@ -199,8 +199,10 @@ export const translations: Record<Language, Record<string, string>> = {
 
     // Advance Money Repayment
     advRepaymentTimeline: "Repayment Timeline",
+    adv1Month: "1 Month (Full in 1 mo)",
     adv2Months: "2 Months (÷2 per month)",
     adv3Months: "3 Months (÷3 per month)",
+    adv4Months: "4 Months (÷4 per month)",
     adv5Months: "5 Months (÷5 per month)",
     advMonthlyInstallment: "Monthly Installment",
     advMaxLimit: "Max advance: ₹10,000",
@@ -463,8 +465,10 @@ export const translations: Record<Language, Record<string, string>> = {
 
     // Advance Money Repayment
     advRepaymentTimeline: "తిరిగి చెల్లించే నెలలు",
+    adv1Month: "1 నెల (పూర్తి మొత్తం)",
     adv2Months: "2 నెలలు (÷2)",
     adv3Months: "3 నెలలు (÷3)",
+    adv4Months: "4 నెలలు (÷4)",
     adv5Months: "5 నెలలు (÷5)",
     advMonthlyInstallment: "నెలవారీ కట్టాల్సిన వాయిదా",
     advMaxLimit: "గరిష్ట అడ్వాన్స్: ₹10,000",

@@ -73,7 +73,7 @@ function verifyJwt(token, secret = JWT_SECRET) {
   return payload;
 }
 
-function requireAdmin(req, res) {
+function requireAuth(req, res) {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
   const payload = verifyJwt(token);
@@ -81,6 +81,12 @@ function requireAdmin(req, res) {
     res.status(401).json({ error: 'Authentication required' });
     return null;
   }
+  return payload;
+}
+
+function requireAdmin(req, res) {
+  const payload = requireAuth(req, res);
+  if (!payload) return null;
   if (payload.role !== 'admin') {
     res.status(403).json({ error: 'Admin privileges required' });
     return null;
@@ -201,7 +207,8 @@ app.get(['/api/hrms/directory', '/hrms/directory'], async (req, res) => {
       { data: advanceRequests },
       { data: locationPins },
       { data: monthlyLeaveQuota },
-      { data: missedPunchRequests }
+      { data: missedPunchRequests },
+      { data: dutyRoster }
     ] = await Promise.all([
       supabase.from('sms_hrms_employees').select('*').order('id', { ascending: true }),
       supabase.from('sms_hrms_attendance').select('*'),
@@ -211,7 +218,8 @@ app.get(['/api/hrms/directory', '/hrms/directory'], async (req, res) => {
       supabase.from('sms_hrms_advance_requests').select('*'),
       supabase.from('sms_hrms_location_pins').select('*'),
       supabase.from('sms_hrms_monthly_leave_quota').select('*'),
-      supabase.from('sms_hrms_missed_punch_requests').select('*')
+      supabase.from('sms_hrms_missed_punch_requests').select('*'),
+      supabase.from('sms_hrms_duty_roster').select('*')
     ]);
 
     if (empErr) console.warn('Employees query notice:', empErr);
@@ -225,7 +233,8 @@ app.get(['/api/hrms/directory', '/hrms/directory'], async (req, res) => {
       sms_hrms_advance_requests: advanceRequests || [],
       sms_hrms_location_pins: locationPins || [],
       sms_hrms_monthly_leave_quota: monthlyLeaveQuota || [],
-      sms_hrms_missed_punch_requests: missedPunchRequests || []
+      sms_hrms_missed_punch_requests: missedPunchRequests || [],
+      sms_hrms_duty_roster: dutyRoster || []
     });
   } catch (err) {
     console.error('Directory fetch error:', err);
@@ -505,13 +514,14 @@ app.post(['/api/hrms/attendance/auto-expire-missed', '/hrms/attendance/auto-expi
     const { empId } = req.body || {};
     if (!empId) return res.status(400).json({ error: 'empId is required' });
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
-    // Find unclosed sessions older than today
+    // Find unclosed sessions WITH an actual check_in_time older than today (never close Leave/Weekoff/Absent rows!)
     const { data: openSessions, error: fetchErr } = await supabase
       .from('sms_hrms_attendance')
       .select('id, date, status, check_in_time, check_out_time, punch_note')
       .eq('employee_id', empId)
+      .not('check_in_time', 'is', null)
       .is('check_out_time', null)
       .lt('date', todayStr)
       .order('date', { ascending: true });
@@ -520,15 +530,21 @@ app.post(['/api/hrms/attendance/auto-expire-missed', '/hrms/attendance/auto-expi
 
     if (openSessions && openSessions.length > 0) {
       for (const session of openSessions) {
+        const stLower = String(session.status || '').toLowerCase();
+        if (stLower === 'leave' || stLower === 'weekoff' || stLower === 'absent') continue;
+
         const sessionDate = session.date;
         const monthStr = sessionDate.slice(0, 7);
+        const [my, mm] = monthStr.split('-').map(Number);
+        const monthEnd = `${monthStr}-${String(new Date(my, mm, 0).getDate()).padStart(2, '0')}`;
 
-        // Count monthly auto punch-outs for this employee
+        // Count monthly auto punch-outs for this employee using DATE-safe range
         const { data: monthRecords } = await supabase
           .from('sms_hrms_attendance')
           .select('id, punch_note, status')
           .eq('employee_id', empId)
-          .like('date', `${monthStr}%`);
+          .gte('date', `${monthStr}-01`)
+          .lte('date', monthEnd);
 
         let priorAutoPunches = 0;
         if (monthRecords) {
@@ -543,7 +559,8 @@ app.post(['/api/hrms/attendance/auto-expire-missed', '/hrms/attendance/auto-expi
           .select('id')
           .eq('employee_id', empId)
           .eq('status', 'approved')
-          .like('missed_date', `${monthStr}%`);
+          .gte('missed_date', `${monthStr}-01`)
+          .lte('missed_date', monthEnd);
 
         const priorApproved = approvedReqs ? approvedReqs.length : 0;
         const totalPriorMissed = priorAutoPunches + priorApproved;
@@ -883,6 +900,515 @@ app.put(['/api/hrms/payroll/payslip', '/hrms/payroll/payslip'], async (req, res)
       error: 'Failed to save payslip. Ensure SQL migration 09_payroll_statutory_and_custom_fields.sql has been executed.',
       details: err?.message
     });
+  }
+});
+
+// --- SALARY ADVANCE & ADMIN HISTORY APIS ---
+function computeAdvanceSchedule(amount, repaymentMonths, paidAmount = 0) {
+  const total = Math.max(0, Number(amount) || 0);
+  const months = Math.max(1, Math.min(5, Math.round(Number(repaymentMonths) || 1)));
+  const monthly = total > 0 ? Math.ceil(total / months) : 0;
+  const paid = Math.min(total, Math.max(0, Number(paidAmount) || 0));
+  const remaining = Math.max(0, total - paid);
+  const instRemaining = remaining <= 0 ? 0 : Math.max(1, Math.min(months, Math.ceil(remaining / Math.max(1, monthly))));
+  return {
+    amount: total,
+    repayment_months: months,
+    monthly_installment: monthly,
+    paid_amount: paid,
+    remaining_amount: remaining,
+    installments_remaining: instRemaining,
+    status: remaining <= 0 ? 'deducted' : 'approved'
+  };
+}
+
+function getServerIstMonthStr() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }).slice(0, 7);
+}
+
+app.post(['/api/hrms/advances/submit', '/hrms/advances/submit'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const user = requireAuth(req, res);
+    if (!user) return;
+
+    const { empId, amount, reason = '', repaymentMonths = 1, advanceType = 'salary' } = req.body || {};
+    const targetEmpId = user.role === 'admin' && empId ? String(empId) : String(user.sub || empId || '');
+    const numAmount = Number(amount);
+    const months = Number(repaymentMonths);
+    const cleanType = advanceType === 'medical' ? 'medical' : 'salary';
+    const maxAllowed = cleanType === 'medical' ? 20000 : 10000;
+
+    if (!targetEmpId || !Number.isFinite(numAmount) || numAmount < 1 || numAmount > maxAllowed) {
+      return res.status(400).json({ error: `Advance amount must be between ₹1 and ₹${maxAllowed.toLocaleString('en-IN')}` });
+    }
+    if (![1, 3, 5].includes(months)) {
+      return res.status(400).json({ error: 'Employees must select 1, 3, or 5 months repayment' });
+    }
+
+    const [{ data: empRow }, { data: existingAdvances }] = await Promise.all([
+      supabase.from('sms_hrms_employees').select('id, experience, joining_date, status').eq('id', targetEmpId).maybeSingle(),
+      supabase.from('sms_hrms_advance_requests').select('id, status, remaining_amount, installments_remaining').eq('employee_id', targetEmpId)
+    ]);
+
+    if (!empRow || empRow.status === 'inactive') {
+      return res.status(403).json({ error: 'Active employee profile required' });
+    }
+
+    const oneYearAgo = new Date();
+    oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
+    const joinDt = empRow.joining_date ? new Date(empRow.joining_date) : null;
+    const isEligible = (Number(empRow.experience) || 0) >= 1 || (joinDt && !isNaN(joinDt.getTime()) && joinDt <= oneYearAgo);
+    if (!isEligible) {
+      return res.status(403).json({ error: 'Minimum 1 year of experience required for salary advance' });
+    }
+
+    const blockingAdvance = (existingAdvances || []).find(a =>
+      a.status === 'pending' ||
+      (a.status === 'approved' && (Number(a.remaining_amount ?? 1) > 0 || Number(a.installments_remaining ?? 0) > 0))
+    );
+    if (blockingAdvance) {
+      return res.status(400).json({
+        error: blockingAdvance.status === 'pending'
+          ? 'You already have a pending advance request awaiting Admin review.'
+          : 'You already have an active advance. Please clear existing installments first.'
+      });
+    }
+
+    const monthlyInstallment = Math.ceil(numAmount / months);
+    const fullPayload = {
+      employee_id: targetEmpId,
+      amount: numAmount,
+      reason: String(reason || '').trim() || (cleanType === 'medical' ? 'Medical Emergency' : 'Salary Advance'),
+      advance_type: cleanType,
+      status: 'pending',
+      repayment_months: months,
+      monthly_installment: monthlyInstallment,
+      installments_remaining: months,
+      paid_amount: 0,
+      remaining_amount: numAmount
+    };
+
+    let insertRes = await supabase.from('sms_hrms_advance_requests').insert([fullPayload]).select('*').single();
+    if (insertRes.error) {
+      const { paid_amount, remaining_amount, ...legacyPayload } = fullPayload;
+      insertRes = await supabase.from('sms_hrms_advance_requests').insert([legacyPayload]).select('*').single();
+    }
+    if (insertRes.error) throw insertRes.error;
+
+    return res.json({ success: true, advance: insertRes.data });
+  } catch (err) {
+    console.error('Submit advance error:', err);
+    return res.status(500).json({ error: 'Failed to submit advance request', details: err?.message });
+  }
+});
+
+app.post(['/api/hrms/advances/admin-create', '/hrms/advances/admin-create'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    const { empId, amount, repaymentMonths = 1, advanceType = 'salary', paidAmount = 0, reason = '', adminNote = '' } = req.body || {};
+    const numAmount = Number(amount);
+    if (!empId || !Number.isFinite(numAmount) || numAmount <= 0) {
+      return res.status(400).json({ error: 'Valid employee ID and positive advance amount are required' });
+    }
+
+    const schedule = computeAdvanceSchedule(numAmount, repaymentMonths, paidAmount);
+    const nowIso = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('sms_hrms_advance_requests')
+      .insert([{
+        employee_id: String(empId),
+        amount: schedule.amount,
+        reason: String(reason || '').trim() || (advanceType === 'medical' ? 'Medical Advance (Admin Entry)' : 'Salary Advance (Admin Entry)'),
+        advance_type: advanceType === 'medical' ? 'medical' : 'salary',
+        status: schedule.status,
+        repayment_months: schedule.repayment_months,
+        monthly_installment: schedule.monthly_installment,
+        installments_remaining: schedule.installments_remaining,
+        paid_amount: schedule.paid_amount,
+        remaining_amount: schedule.remaining_amount,
+        admin_note: adminNote ? String(adminNote).trim() : null,
+        added_by: admin.id,
+        approved_at: nowIso,
+        deducted_in_month: schedule.status === 'deducted' ? getServerIstMonthStr() : null
+      }])
+      .select('*')
+      .single();
+
+    if (error) throw error;
+    return res.json({ success: true, advance: data });
+  } catch (err) {
+    console.error('Admin create advance error:', err);
+    return res.status(500).json({
+      error: 'Failed to create advance. Ensure SQL migration 11_advance_emi_and_admin_history.sql has been executed.',
+      details: err?.message
+    });
+  }
+});
+
+app.patch(['/api/hrms/advances/:id/decision', '/hrms/advances/:id/decision'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    const { id } = req.params;
+    const { action, repaymentMonths, adminNote } = req.body || {};
+    if (!id || !['approve', 'reject'].includes(String(action))) {
+      return res.status(400).json({ error: 'Valid advance ID and action (approve/reject) are required' });
+    }
+
+    const { data: existing, error: fetchErr } = await supabase
+      .from('sms_hrms_advance_requests')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (fetchErr || !existing) {
+      return res.status(404).json({ error: 'Advance request not found' });
+    }
+
+    let updatePayload;
+    if (action === 'reject') {
+      updatePayload = {
+        status: 'rejected',
+        paid_amount: 0,
+        remaining_amount: 0,
+        installments_remaining: 0,
+        ...(adminNote !== undefined ? { admin_note: String(adminNote).trim() || null } : {})
+      };
+    } else {
+      const targetMonths = repaymentMonths ?? existing.repayment_months ?? 1;
+      const schedule = computeAdvanceSchedule(existing.amount, targetMonths, existing.paid_amount ?? 0);
+      updatePayload = {
+        status: schedule.status,
+        repayment_months: schedule.repayment_months,
+        monthly_installment: schedule.monthly_installment,
+        installments_remaining: schedule.installments_remaining,
+        paid_amount: schedule.paid_amount,
+        remaining_amount: schedule.remaining_amount,
+        approved_at: new Date().toISOString(),
+        ...(adminNote !== undefined ? { admin_note: String(adminNote).trim() || null } : {})
+      };
+    }
+
+    const { data, error } = await supabase
+      .from('sms_hrms_advance_requests')
+      .update(updatePayload)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error) throw error;
+    return res.json({ success: true, advance: data });
+  } catch (err) {
+    console.error('Advance decision error:', err);
+    return res.status(500).json({
+      error: 'Failed to update advance status. Ensure SQL migration 11_advance_emi_and_admin_history.sql has been executed.',
+      details: err?.message
+    });
+  }
+});
+
+app.patch(['/api/hrms/advances/:id/payment', '/hrms/advances/:id/payment'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    const { id } = req.params;
+    const { paidAmount, repaymentMonths, adminNote, markCleared } = req.body || {};
+    const { data: existing, error: fetchErr } = await supabase
+      .from('sms_hrms_advance_requests')
+      .select('*')
+      .eq('id', id)
+      .single();
+
+    if (fetchErr || !existing) {
+      return res.status(404).json({ error: 'Advance request not found' });
+    }
+
+    const targetMonths = repaymentMonths ?? existing.repayment_months ?? 1;
+    const targetPaid = markCleared ? existing.amount : (paidAmount !== undefined ? paidAmount : (existing.paid_amount ?? 0));
+    const schedule = computeAdvanceSchedule(existing.amount, targetMonths, targetPaid);
+
+    const updatePayload = {
+      repayment_months: schedule.repayment_months,
+      monthly_installment: schedule.monthly_installment,
+      installments_remaining: schedule.installments_remaining,
+      paid_amount: schedule.paid_amount,
+      remaining_amount: schedule.remaining_amount,
+      status: schedule.status,
+      ...(schedule.status === 'deducted' ? { deducted_in_month: getServerIstMonthStr() } : {}),
+      ...(adminNote !== undefined ? { admin_note: String(adminNote).trim() || null } : {})
+    };
+
+    const { data, error } = await supabase
+      .from('sms_hrms_advance_requests')
+      .update(updatePayload)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error) throw error;
+    return res.json({ success: true, advance: data });
+  } catch (err) {
+    console.error('Advance payment update error:', err);
+    return res.status(500).json({
+      error: 'Failed to update advance payment details.',
+      details: err?.message
+    });
+  }
+});
+
+// --- DUTY ROSTER BATCH & RANGE APIS ---
+function enumerateRosterDates(fromDate, toDate) {
+  const [sy, sm, sd] = String(fromDate).split('-').map(Number);
+  const [ey, em, ed] = String(toDate).split('-').map(Number);
+  const cur = new Date(sy, sm - 1, sd);
+  const end = new Date(ey, em - 1, ed);
+  const out = [];
+  while (cur <= end && out.length < 95) {
+    const y = cur.getFullYear();
+    const m = String(cur.getMonth() + 1).padStart(2, '0');
+    const d = String(cur.getDate()).padStart(2, '0');
+    out.push({ dateStr: `${y}-${m}-${d}`, dayOfWeek: cur.getDay() });
+    cur.setDate(cur.getDate() + 1);
+  }
+  return out;
+}
+
+app.get(['/api/hrms/roster', '/hrms/roster'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const { from, to, employeeId } = req.query || {};
+    if (!from || !to) {
+      return res.status(400).json({ error: 'from and to query dates (YYYY-MM-DD) are required' });
+    }
+
+    let query = supabase
+      .from('sms_hrms_duty_roster')
+      .select('*')
+      .gte('shift_date', String(from))
+      .lte('shift_date', String(to))
+      .order('shift_date', { ascending: true });
+
+    if (employeeId) {
+      query = query.eq('employee_id', String(employeeId));
+    }
+
+    const { data, error } = await query;
+    if (error) throw error;
+    return res.json({ shifts: data || [] });
+  } catch (err) {
+    console.error('Fetch roster range error:', err);
+    return res.status(500).json({ error: 'Failed to fetch duty roster', details: err?.message });
+  }
+});
+
+app.post(['/api/hrms/roster/bulk-assign', '/hrms/roster/bulk-assign'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    const {
+      employeeIds,
+      fromDate,
+      toDate,
+      daysOfWeek,
+      shift,
+      mode = 'overwrite',
+      skipApprovedLeaves = true
+    } = req.body || {};
+
+    if (!Array.isArray(employeeIds) || employeeIds.length === 0 || !fromDate || !toDate || !shift) {
+      return res.status(400).json({ error: 'employeeIds, fromDate, toDate, and shift are required' });
+    }
+    if (fromDate > toDate) {
+      return res.status(400).json({ error: 'fromDate must be on or before toDate' });
+    }
+
+    const dateList = enumerateRosterDates(fromDate, toDate);
+    if (dateList.length === 0 || dateList.length > 92) {
+      return res.status(400).json({ error: 'Date range must be between 1 and 92 days' });
+    }
+
+    const allowedDays = Array.isArray(daysOfWeek) && daysOfWeek.length > 0
+      ? new Set(daysOfWeek.map(Number))
+      : null;
+
+    const filteredDates = allowedDays
+      ? dateList.filter(d => allowedDays.has(d.dayOfWeek))
+      : dateList;
+
+    if (filteredDates.length === 0) {
+      return res.json({ success: true, assignedCount: 0, skippedCount: 0, shifts: [] });
+    }
+
+    const [{ data: dbEmps }, { data: existingRows }, { data: approvedLeaves }] = await Promise.all([
+      supabase.from('sms_hrms_employees').select('id, status, joining_date').in('id', employeeIds),
+      mode === 'fill_empty'
+        ? supabase.from('sms_hrms_duty_roster').select('employee_id, shift_date').in('employee_id', employeeIds).gte('shift_date', fromDate).lte('shift_date', toDate)
+        : Promise.resolve({ data: [] }),
+      skipApprovedLeaves
+        ? supabase.from('sms_hrms_leave_requests').select('employee_id, from_date, to_date, status').in('employee_id', employeeIds).lte('from_date', toDate).gte('to_date', fromDate)
+        : Promise.resolve({ data: [] })
+    ]);
+
+    const empMap = new Map((dbEmps || []).map(e => [e.id, e]));
+    const existingSet = new Set((existingRows || []).map(r => `${r.employee_id}::${r.shift_date}`));
+    const leaveMap = new Map();
+    (approvedLeaves || []).forEach(l => {
+      if (String(l.status || '').toLowerCase() === 'approved') {
+        const list = leaveMap.get(l.employee_id) || [];
+        list.push({ from: l.from_date, to: l.to_date });
+        leaveMap.set(l.employee_id, list);
+      }
+    });
+
+    const shiftLabel = String(shift.shiftLabel || 'Custom Shift').trim();
+    const shiftStart = String(shift.shiftStart || '09:00').slice(0, 5);
+    const shiftEnd = String(shift.shiftEnd || '17:00').slice(0, 5);
+    const isOvernight = shiftLabel !== 'Off' && shiftEnd <= shiftStart;
+    const isPublished = shift.isPublished !== false;
+
+    const rowsToUpsert = [];
+    let skippedCount = 0;
+
+    for (const empId of employeeIds) {
+      const emp = empMap.get(empId);
+      if (!emp || emp.status === 'inactive') {
+        skippedCount += filteredDates.length;
+        continue;
+      }
+      const empLeaves = leaveMap.get(empId) || [];
+
+      for (const { dateStr } of filteredDates) {
+        if (emp.joining_date && dateStr < emp.joining_date) {
+          skippedCount++;
+          continue;
+        }
+        if (skipApprovedLeaves && empLeaves.some(lr => dateStr >= lr.from && dateStr <= lr.to)) {
+          skippedCount++;
+          continue;
+        }
+        if (mode === 'fill_empty' && existingSet.has(`${empId}::${dateStr}`)) {
+          skippedCount++;
+          continue;
+        }
+        rowsToUpsert.push({
+          employee_id: empId,
+          shift_date: dateStr,
+          shift_start: shiftStart,
+          shift_end: shiftEnd,
+          shift_label: shiftLabel,
+          notes: shift.notes || null,
+          color_class: shift.colorClass || null,
+          is_overnight: isOvernight,
+          is_published: isPublished,
+          created_by: admin.sub || null,
+          updated_at: new Date().toISOString()
+        });
+      }
+    }
+
+    if (rowsToUpsert.length === 0) {
+      return res.json({ success: true, assignedCount: 0, skippedCount, shifts: [] });
+    }
+
+    let upsertRes = await supabase
+      .from('sms_hrms_duty_roster')
+      .upsert(rowsToUpsert, { onConflict: 'employee_id,shift_date' })
+      .select('*');
+
+    // Graceful fallback if SQL 10 hasn't added color_class/is_overnight/updated_at columns yet
+    if (upsertRes.error) {
+      const legacyRows = rowsToUpsert.map(({ color_class, is_overnight, updated_at, ...rest }) => rest);
+      upsertRes = await supabase
+        .from('sms_hrms_duty_roster')
+        .upsert(legacyRows, { onConflict: 'employee_id,shift_date' })
+        .select('*');
+    }
+
+    if (upsertRes.error) throw upsertRes.error;
+
+    return res.json({
+      success: true,
+      assignedCount: rowsToUpsert.length,
+      skippedCount,
+      shifts: upsertRes.data || []
+    });
+  } catch (err) {
+    console.error('Bulk assign roster error:', err);
+    return res.status(500).json({ error: 'Failed to assign roster range', details: err?.message });
+  }
+});
+
+app.post(['/api/hrms/roster/bulk-clear', '/hrms/roster/bulk-clear'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    const { employeeIds, fromDate, toDate, daysOfWeek } = req.body || {};
+    if (!Array.isArray(employeeIds) || employeeIds.length === 0 || !fromDate || !toDate) {
+      return res.status(400).json({ error: 'employeeIds, fromDate, and toDate are required' });
+    }
+
+    let query = supabase
+      .from('sms_hrms_duty_roster')
+      .delete()
+      .in('employee_id', employeeIds)
+      .gte('shift_date', fromDate)
+      .lte('shift_date', toDate);
+
+    if (Array.isArray(daysOfWeek) && daysOfWeek.length > 0 && daysOfWeek.length < 7) {
+      const allowedDays = new Set(daysOfWeek.map(Number));
+      const matchingDates = enumerateRosterDates(fromDate, toDate)
+        .filter(d => allowedDays.has(d.dayOfWeek))
+        .map(d => d.dateStr);
+      if (matchingDates.length === 0) {
+        return res.json({ success: true, clearedCount: 0 });
+      }
+      query = query.in('shift_date', matchingDates);
+    }
+
+    const { data, error } = await query.select('id');
+    if (error) throw error;
+
+    return res.json({ success: true, clearedCount: (data || []).length });
+  } catch (err) {
+    console.error('Bulk clear roster error:', err);
+    return res.status(500).json({ error: 'Failed to clear roster range', details: err?.message });
+  }
+});
+
+app.post(['/api/hrms/roster/publish', '/hrms/roster/publish'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    const { fromDate, toDate } = req.body || {};
+    if (!fromDate || !toDate) {
+      return res.status(400).json({ error: 'fromDate and toDate are required' });
+    }
+
+    const { data, error } = await supabase
+      .from('sms_hrms_duty_roster')
+      .update({ is_published: true })
+      .gte('shift_date', fromDate)
+      .lte('shift_date', toDate)
+      .select('id');
+
+    if (error) throw error;
+    return res.json({ success: true, publishedCount: (data || []).length });
+  } catch (err) {
+    console.error('Publish roster range error:', err);
+    return res.status(500).json({ error: 'Failed to publish roster', details: err?.message });
   }
 });
 

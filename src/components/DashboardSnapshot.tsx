@@ -225,6 +225,10 @@ export default function DashboardSnapshot({ language, currentUser, isCheckedIn, 
     if (currentUser.status === 'inactive' || hasCheckedOutToday) return;
 
     if (!isCheckedIn) {
+      if (shiftWindow.isEarly) {
+        alert(shiftWindow.message || `Punch-in opens at ${shiftWindow.windowStartStr} (30 mins before shift start).`);
+        return;
+      }
       if (shiftWindow.isLate) {
         setMissedPunchType('in');
         setMissedPunchDate(todayStr);
@@ -310,7 +314,9 @@ export default function DashboardSnapshot({ language, currentUser, isCheckedIn, 
                     )
                   ) : (
                     <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-slate-50 text-slate-500 border border-slate-200/60">
-                      Regular Hours (09:00 - 17:00)
+                      {shiftWindow.allowed
+                        ? `Open Schedule (${shiftWindow.shiftStart} - ${shiftWindow.shiftEnd})`
+                        : 'Open Hours (06:00 AM – 10:30 AM cutoff)'}
                     </span>
                   )
                 )}
@@ -347,7 +353,7 @@ export default function DashboardSnapshot({ language, currentUser, isCheckedIn, 
                   </div>
                 ))
               ) : (
-                [{label:"Shift Start",val:latestCheckIn?.checkInTime || todayShift?.shiftStart || "09:00 AM"},{label:"Worked Today",val:isCheckedIn?"Live Running":`${todayWorkedHrs} hrs`},{label:"Shift Stops",val:latestCheckIn?.checkOutTime || todayShift?.shiftEnd || "05:00 PM"}].map(item=>(
+                [{label:"Shift Start",val:latestCheckIn?.checkInTime || todayShift?.shiftStart || (shiftWindow.allowed ? shiftWindow.shiftStart : "06:00–10:30 AM")},{label:"Worked Today",val:isCheckedIn?"Live Running":`${todayWorkedHrs} hrs`},{label:"Shift Stops",val:latestCheckIn?.checkOutTime || todayShift?.shiftEnd || (shiftWindow.allowed ? shiftWindow.shiftEnd : "8 hrs / Cutoff 10:30 AM")}].map(item=>(
                   <div key={item.label} className="text-center bg-slate-50 px-4 py-2 rounded-xl min-w-[100px]">
                     <p className="text-[9px] text-slate-400 font-bold uppercase tracking-wide">{item.label}</p>
                     <p className="text-xs font-bold text-slate-700">{item.val}</p>

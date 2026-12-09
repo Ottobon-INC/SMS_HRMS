@@ -161,7 +161,7 @@ export default function App() {
   const { applyLeave, approveLeave, rejectLeave, deleteLeave, updateBalances } = useLeaves(false, loadData);
   const { toggleCheckIn, updateAttendance, forceCloseSession } = useAttendance(false, loadData);
   const { runBulkPayroll, updatePayslip, generateSinglePayslip } = usePayroll(false, loadData);
-  const { submitAdvance, approveAdvance, rejectAdvance } = useAdvances(false, loadData);
+  const { submitAdvance, approveAdvance, rejectAdvance, createAdminAdvance, updateAdvancePayment } = useAdvances(false, loadData);
   const { addPin } = useLocationPins(currentUser?.id, false);
   const { tasks, createTask, updateTask, updateTaskStatus, deleteTask } = useTaskModule(employees);
 
@@ -317,6 +317,8 @@ export default function App() {
               onSubmitAdvance={submitAdvance}
               onApproveAdvance={approveAdvance}
               onRejectAdvance={rejectAdvance}
+              onCreateAdminAdvance={createAdminAdvance}
+              onUpdateAdvancePayment={updateAdvancePayment}
               onAddEmployee={addEmployee}
               onUpdateEmployee={updateEmployee}
               onDeleteEmployee={deleteEmployee}

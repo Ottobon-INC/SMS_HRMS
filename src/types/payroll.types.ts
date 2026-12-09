@@ -10,12 +10,26 @@ export interface Deduction {
   amount: number;
 }
 
+export interface AdvanceSlipDetail {
+  advanceId: string;
+  advanceType: 'salary' | 'medical';
+  totalAmount: number;
+  repaymentMonths: number;
+  installmentNumber: number;
+  monthlyCut: number;
+  totalPaidAfterThisMonth: number;
+  remainingBalanceAfterThisMonth: number;
+  basicPayBeforeCut?: number;
+  basicPayAfterCut?: number;
+}
+
 export interface StatutorySnapshot {
   panNo?: string;
   pfUan?: string;
   esiNo?: string;
   bankDetails?: BankDetails;
   customFields?: CustomPayrollField[];
+  advanceDetails?: AdvanceSlipDetail[];
 }
 
 export interface Payslip {

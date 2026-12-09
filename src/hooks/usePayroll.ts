@@ -1,8 +1,9 @@
-import { Employee, Payslip } from '../types';
+import { Employee, Payslip, AdvanceRequest, StatutorySnapshot, AdvanceSlipDetail, MissedPunchRequest } from '../types';
 import * as payrollService from '../lib/services/payroll-service';
 import { decrementInstallment } from '../lib/services/advance-service';
-import { fetchPayrollConfig, defaultPayrollConfig } from '../lib/services/payroll-config-service';
+import { fetchPayrollConfig } from '../lib/services/payroll-config-service';
 import { computeAttendanceStats } from '../lib/utils/attendance-stats';
+import { buildAdvanceSlipDetail, resolveAdvancesForPayroll } from '../lib/utils/advance-calculator';
 import { AttendanceRecord, LeaveRequest } from '../types';
 
 export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) {
@@ -34,12 +35,13 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
     month: string,
     basicPay: number,
     hasExisting: boolean,
-    approvedAdvances: { id: string; amount: number; repaymentMonths?: number; monthlyInstallment?: number; installmentsRemaining?: number; advanceType?: 'salary' | 'medical' }[],
+    approvedAdvances: AdvanceRequest[],
     attendanceRecords: AttendanceRecord[],
     leaveRequests: LeaveRequest[],
     joiningDate?: string,
-    missedPunchRequests?: import('../types').MissedPunchRequest[],
-    statutorySnapshot?: import('../types').StatutorySnapshot
+    missedPunchRequests?: MissedPunchRequest[],
+    statutorySnapshot?: StatutorySnapshot,
+    existingPayslip?: Payslip
   ) => {
     if (isLocalMode) {
       alert("Payslip updates require an online database connection.");
@@ -63,28 +65,16 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
     const pfAmt = Math.round(basicPay * (config.pf_percent / 100));
     const profTax = config.professional_tax;
 
-    // Installment-based advance deductions only
-    const activeAdvances = approvedAdvances.filter(
-      a => (a.installmentsRemaining ?? 0) > 0
-    );
-
-    let advanceInstallmentTotal = 0;
-    const advanceIds: string[] = [];
+    const resolvedAdv = resolveAdvancesForPayroll(approvedAdvances, month, basicPay, existingPayslip);
+    const advanceInstallmentTotal = resolvedAdv.totalCut;
+    const deductedAdvances = resolvedAdv.deductionsToDecrement;
+    const advanceDetails: AdvanceSlipDetail[] = resolvedAdv.advanceDetails;
 
     const deductionsArr: { nameKey: string; amount: number }[] = [
       { nameKey: 'providentFund', amount: pfAmt },
-      { nameKey: 'professionalTax', amount: profTax }
+      { nameKey: 'professionalTax', amount: profTax },
+      ...resolvedAdv.deductionItems
     ];
-
-    for (const adv of activeAdvances) {
-      const installment = adv.monthlyInstallment ?? Math.ceil(adv.amount / (adv.repaymentMonths ?? 2));
-      advanceInstallmentTotal += installment;
-      advanceIds.push(adv.id);
-      deductionsArr.push({ 
-        nameKey: adv.advanceType === 'medical' ? 'advanceInstallment_medical' : 'advanceInstallment_salary', 
-        amount: installment 
-      });
-    }
 
     const stats = computeAttendanceStats(month, attendanceRecords, leaveRequests, joiningDate, missedPunchRequests);
     const dailyPay = stats.workingDays > 0 ? (basicPay / stats.workingDays) : 0;
@@ -134,16 +124,17 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
       halfDays: stats.halfDays,
       isManuallyEdited: false,
       customFields: [],
-      statutorySnapshot
+      statutorySnapshot: {
+        ...(statutorySnapshot || {}),
+        advanceDetails
+      }
     };
 
     await payrollService.savePayslipToSupabase(empId, payslip);
 
-    // Decrement installments counter for each active advance only for new payslip
-    if (!hasExisting) {
-      for (const advId of advanceIds) {
-        await decrementInstallment(advId);
-      }
+    // Decrement installments counter & update paid/remaining balance for undeducted advances
+    for (const item of deductedAdvances) {
+      await decrementInstallment(item.id, month, item.amount);
     }
 
     await loadData();

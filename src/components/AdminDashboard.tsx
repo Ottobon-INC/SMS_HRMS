@@ -6,6 +6,7 @@ import TickerAlert from './TickerAlert';
 import { defaultPayrollConfig } from '../lib/services/payroll-config-service';
 import { getTieredAllowances } from '../lib/services/payroll-service';
 import { countPendingMissedPunches } from '../lib/services/missed-punch-service';
+import { getIstDateStr } from '../lib/utils';
 
 interface AdminDashboardProps {
   language: Language;
@@ -105,8 +106,8 @@ export default function AdminDashboard({ language, employees, setActiveTab }: Ad
     }
   }[language];
 
-  // Get today's date string
-  const todayStr = new Date().toISOString().split('T')[0];
+  // Get today's date string (IST)
+  const todayStr = getIstDateStr();
   
   // Collect today's check-ins with location
   const todaysCheckIns = employees

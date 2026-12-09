@@ -102,9 +102,14 @@ CREATE TABLE IF NOT EXISTS "sms_hrms_advance_requests" (
     "reason" TEXT NOT NULL,
     "advance_type" VARCHAR(50) DEFAULT 'salary' CHECK ("advance_type" IN ('salary', 'medical')),
     "status" VARCHAR(50) NOT NULL DEFAULT 'pending' CHECK ("status" IN ('pending', 'approved', 'rejected', 'deducted')),
-    "repayment_months" INTEGER DEFAULT 2 CHECK ("repayment_months" IN (2, 3, 5)),
+    "repayment_months" INTEGER DEFAULT 1 CHECK ("repayment_months" IN (1, 2, 3, 4, 5)),
     "monthly_installment" NUMERIC(12, 2) DEFAULT 0.00,
     "installments_remaining" INTEGER DEFAULT 0,
+    "paid_amount" NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    "remaining_amount" NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    "admin_note" TEXT,
+    "added_by" VARCHAR(255),
+    "last_deducted_month" VARCHAR(7),
     "submitted_at" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     "approved_at" TIMESTAMP WITH TIME ZONE,
     "deducted_in_month" VARCHAR(7),
@@ -217,9 +222,12 @@ CREATE TABLE IF NOT EXISTS "sms_hrms_duty_roster" (
   "shift_end" TIME NOT NULL,
   "shift_label" VARCHAR(255),
   "notes" TEXT,
+  "color_class" VARCHAR(200),
+  "is_overnight" BOOLEAN DEFAULT FALSE,
   "is_published" BOOLEAN DEFAULT FALSE,
   "created_by" VARCHAR(255) REFERENCES "sms_hrms_employees"("id"),
   "created_at" TIMESTAMPTZ DEFAULT NOW(),
+  "updated_at" TIMESTAMPTZ DEFAULT NOW(),
   CONSTRAINT unique_roster_entry UNIQUE ("employee_id", "shift_date")
 );
 

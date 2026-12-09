@@ -1,6 +1,7 @@
 import { supabase } from '../supabase-client';
 import { DB_TABLES } from '../../core/database.tables';
 import { MissedPunchRequest, MissedPunchStatus } from '../../types';
+import { getIstDateStr } from '../utils';
 
 /** Employee submits a missed punch request */
 export async function submitMissedPunchRequest(
@@ -34,19 +35,22 @@ export async function submitMissedPunchRequest(
   if (error) throw error;
 
   // If applying for Missed Punch-In on today's date, ensure an active session is started immediately
-  const todayStr = new Date().toLocaleDateString('en-CA');
+  const todayStr = getIstDateStr();
   if (punchType === 'in' && missedDate === todayStr) {
     try {
-      const { data: existingAtt } = await supabase
+      const { data: existingRows } = await supabase
         .from(DB_TABLES.ATTENDANCE)
-        .select('id')
+        .select('id, check_in_time')
         .eq('employee_id', empId)
         .eq('date', todayStr)
-        .maybeSingle();
+        .order('session_number', { ascending: false })
+        .limit(1);
 
-      if (!existingAtt) {
-        const now = new Date();
-        const currentTime = now.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false });
+      const latestAtt = existingRows?.[0];
+      const now = new Date();
+      const currentTime = now.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false });
+
+      if (!latestAtt) {
         await supabase
           .from(DB_TABLES.ATTENDANCE)
           .insert([{
@@ -58,6 +62,16 @@ export async function submitMissedPunchRequest(
             punch_note: `[Missed Punch-In: ${reason || 'Late arrival'}]`,
             session_number: 1
           }]);
+      } else if (!latestAtt.check_in_time) {
+        await supabase
+          .from(DB_TABLES.ATTENDANCE)
+          .update({
+            status: 'Present',
+            check_in_time: currentTime,
+            check_out_time: null,
+            punch_note: `[Missed Punch-In: ${reason || 'Late arrival'}]`
+          })
+          .eq('id', latestAtt.id);
       }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('hrms:attendance-updated'));

@@ -1,6 +1,7 @@
 import { supabase } from '../supabase-client';
 import { DB_TABLES } from '../../core/database.tables';
 import { Employee, LeaveBalance, LeaveType, LeaveStatus, AttendanceRecord, AttendanceStatus, CheckInLog, Payslip, MonthlyLeaveQuota } from '../../types';
+import { computeWorkedHours, getIstDateStr } from '../../shared/utils/date-format';
 
 export async function fetchAllEmployeesData(): Promise<Employee[]> {
   let emps: any[] = [];
@@ -12,6 +13,7 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
   let pinsList: any[] = [];
   let quotaList: any[] = [];
   let missedPunchesList: any[] = [];
+  let dutyRosterList: any[] = [];
 
   const token = typeof window !== 'undefined' ? localStorage.getItem('hrms_auth_token') : null;
   let fetchedFromDirectory = false;
@@ -40,6 +42,7 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
           pinsList = json.sms_hrms_location_pins || [];
           quotaList = json.sms_hrms_monthly_leave_quota || [];
           missedPunchesList = json.sms_hrms_missed_punch_requests || [];
+          dutyRosterList = json.sms_hrms_duty_roster || [];
           fetchedFromDirectory = true;
         }
       }
@@ -97,6 +100,7 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
     const { data: pins } = await supabase.from(DB_TABLES.LOCATION_PINS).select('*');
     const { data: quotas } = await supabase.from(DB_TABLES.MONTHLY_LEAVE_QUOTA).select('*');
     const { data: missedPunches } = await supabase.from(DB_TABLES.MISSED_PUNCH_REQUESTS).select('*');
+    const { data: dutyRoster } = await supabase.from(DB_TABLES.DUTY_ROSTER).select('*');
 
     attendanceList = att || [];
     leavesList = leaves || [];
@@ -106,6 +110,7 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
     pinsList = pins || [];
     quotaList = quotas || [];
     missedPunchesList = missedPunches || [];
+    dutyRosterList = dutyRoster || [];
   }
 
   const currentMonth = new Date().toISOString().substring(0, 7);
@@ -193,17 +198,10 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
     const empAtt = attendanceList.filter(a => a.employee_id === emp.id);
     const attendanceRecords: AttendanceRecord[] = empAtt.map(a => {
       let recStatus = (a.status || 'present').toLowerCase() as AttendanceStatus;
-      // If employee worked full 8 hours (or >= 7.8 hrs), they completed full shift -> guaranteed PRESENT!
-      if (a.check_in_time && a.check_out_time) {
-        try {
-          const [h1, m1, s1] = a.check_in_time.split(':').map(Number);
-          const [h2, m2, s2] = a.check_out_time.split(':').map(Number);
-          const diffMs = (h2 * 3600 + m2 * 60 + s2) - (h1 * 3600 + m1 * 60 + s1);
-          const hrs = diffMs > 0 ? diffMs / 3600 : 0;
-          if (hrs >= 7.8) {
-            recStatus = 'present';
-          }
-        } catch { }
+      // If employee worked full 8 hours (or >= 7.8 hrs, including overnight shifts), they completed full shift -> guaranteed PRESENT!
+      const hrs = computeWorkedHours(a.check_in_time, a.check_out_time);
+      if (hrs !== null && hrs >= 7.8) {
+        recStatus = 'present';
       }
       return {
         date: a.date,
@@ -219,17 +217,7 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
     const checkInLogs: CheckInLog[] = empAtt
       .filter(a => a.check_in_time)
       .map(a => {
-        let totalHours: number | null = null;
-        if (a.check_in_time && a.check_out_time) {
-          try {
-            const [h1, m1, s1] = a.check_in_time.split(':').map(Number);
-            const [h2, m2, s2] = a.check_out_time.split(':').map(Number);
-            const diffMs = (h2 * 3600 + m2 * 60 + s2) - (h1 * 3600 + m1 * 60 + s1);
-            totalHours = diffMs > 0 ? parseFloat((diffMs / 3600).toFixed(2)) : 0;
-          } catch (e) {
-            totalHours = null;
-          }
-        }
+        const totalHours = computeWorkedHours(a.check_in_time, a.check_out_time);
         return {
           id: a.id,
           date: a.date,
@@ -263,8 +251,8 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
         pinType: (p.pin_type || 'other') as import('../../types').PinType
       }));
 
-    // Determine check-in status for today
-    const todayStr = new Date().toISOString().split('T')[0];
+    // Determine check-in status for today (IST)
+    const todayStr = getIstDateStr();
     const todayRecord = empAtt.find(a => a.date === todayStr);
     const isCheckedIn = !!(todayRecord && todayRecord.check_in_time && !todayRecord.check_out_time);
 
@@ -339,18 +327,42 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
       advanceRequests: advancesList
         .filter(a => a.employee_id === emp.id)
         .map(a => {
+          const amount = Number(a.amount);
+          const repaymentMonths = Number(a.repayment_months || 1) as import('../../types').RepaymentTimeline;
+          const monthlyInstallment = a.monthly_installment ? Number(a.monthly_installment) : Math.ceil(amount / repaymentMonths);
+          const installmentsRemaining = a.installments_remaining ?? (a.status === 'deducted' || a.status === 'rejected' ? 0 : repaymentMonths);
+          const hasExplicitPaid = a.paid_amount !== undefined && a.paid_amount !== null;
+          const paidAmount = hasExplicitPaid
+            ? Number(a.paid_amount)
+            : a.status === 'deducted'
+              ? amount
+              : a.status === 'approved'
+                ? Math.min(amount, Math.max(0, repaymentMonths - installmentsRemaining) * monthlyInstallment)
+                : 0;
+          const hasExplicitRemaining = a.remaining_amount !== undefined && a.remaining_amount !== null;
+          const remainingAmount = hasExplicitRemaining
+            ? Number(a.remaining_amount)
+            : a.status === 'deducted' || a.status === 'rejected'
+              ? 0
+              : Math.max(0, amount - paidAmount);
+
           return {
             id: a.id,
             advanceType: (a.advance_type || 'salary') as 'salary' | 'medical',
-            amount: Number(a.amount),
+            amount,
             reason: a.reason,
             status: a.status as any,
             submittedAt: a.submitted_at,
             approvedAt: a.approved_at,
             deductedInMonth: a.deducted_in_month,
-            repaymentMonths: a.repayment_months as (2 | 3 | 5) | undefined,
-            monthlyInstallment: a.monthly_installment ? Number(a.monthly_installment) : undefined,
-            installmentsRemaining: a.installments_remaining ?? undefined
+            repaymentMonths,
+            monthlyInstallment,
+            installmentsRemaining,
+            paidAmount,
+            remainingAmount,
+            adminNote: a.admin_note || undefined,
+            addedBy: a.added_by || undefined,
+            lastDeductedMonth: a.last_deducted_month || undefined
           };
         }),
       missedPunchRequests: missedPunchesList
@@ -367,7 +379,25 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
           resolvedAt: m.resolved_at,
           resolvedBy: m.resolved_by,
           createdAt: m.created_at
-        }))
+        })),
+      shifts: dutyRosterList
+        .filter(s => s.employee_id === emp.id)
+        .map(s => {
+          const start = s.shift_start?.slice(0, 5) || s.shift_start;
+          const end = s.shift_end?.slice(0, 5) || s.shift_end;
+          return {
+            id: s.id,
+            employeeId: s.employee_id,
+            shiftDate: s.shift_date,
+            shiftStart: start,
+            shiftEnd: end,
+            shiftLabel: s.shift_label,
+            notes: s.notes,
+            colorClass: s.color_class || undefined,
+            isPublished: s.is_published,
+            isOvernight: s.is_overnight ?? (end <= start && s.shift_label !== 'Off')
+          };
+        })
     };
 
   });

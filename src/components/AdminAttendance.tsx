@@ -2,8 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { Calendar, UserCheck, AlertCircle, ArrowLeft, Users, Check, Moon, HelpCircle, MapPin, Clock, FileWarning, CheckCircle, XCircle } from 'lucide-react';
 import { Language, Employee, AttendanceStatus, MissedPunchRequest } from '../types';
 import { translations } from '../translations';
-import { generateMonthOptions, formatMonth } from '../lib/utils';
+import { generateMonthOptions, formatMonth, getIstDateStr } from '../lib/utils';
 import LocationPinTimeline from './LocationPinTimeline';
+import { resolveDayAttendance } from '../lib/utils/attendance-mispunch';
 
 interface AdminAttendanceProps {
   language: Language;
@@ -21,7 +22,7 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
   const [editTarget, setEditTarget] = useState<{ empId: string, date: string, status: AttendanceStatus | 'blank' } | null>(null);
   const [showInactive, setShowInactive] = useState(false);
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getIstDateStr();
 
   // Live timer for tracking hours today
   const [now, setNow] = useState(new Date());
@@ -67,22 +68,28 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
   };
 
   // Calculate statistics for today across the active team (excluding inactive employees)
-  const totalEmployees = employees.filter(e => e.role !== 'admin' && e.status !== 'inactive').length;
+  const activeEmployees = employees.filter(e => e.role !== 'admin' && e.status !== 'inactive');
+  const totalEmployees = activeEmployees.length;
   const inactiveCount = employees.filter(e => e.role !== 'admin' && e.status === 'inactive').length;
 
-  const presentToday = employees.filter(e => {
-    if (e.role === 'admin' || e.status === 'inactive') return false;
-    const todayRec = (e.attendanceRecords || []).find(r => r.date === todayStr);
-    return e.isCheckedIn || (todayRec && todayRec.status === 'present');
-  }).length;
+  const todayResolved = activeEmployees.map(e => ({
+    emp: e,
+    resolved: resolveDayAttendance(e, todayStr, todayStr)
+  }));
 
-  const leaveToday = employees.filter(e => {
-    if (e.role === 'admin' || e.status === 'inactive') return false;
-    const todayRec = (e.attendanceRecords || []).find(r => r.date === todayStr);
-    return todayRec && todayRec.status === 'leave';
-  }).length;
+  const mispunchToday = todayResolved.filter(({ resolved }) => resolved.isMispunch).length;
 
-  const absentToday = Math.max(0, totalEmployees - presentToday - leaveToday);
+  // User rule: An employee with a mispunch counts in BOTH Present Today AND Mispunches Today
+  const presentToday = todayResolved.filter(({ emp, resolved }) =>
+    emp.isCheckedIn ||
+    resolved.status === 'present' ||
+    resolved.status === 'mispunch' ||
+    resolved.isMispunch
+  ).length;
+
+  const leaveToday = todayResolved.filter(({ resolved }) => resolved.status === 'leave').length;
+  const weekoffToday = todayResolved.filter(({ resolved }) => resolved.status === 'weekoff').length;
+  const absentToday = Math.max(0, totalEmployees - presentToday - leaveToday - weekoffToday);
 
   // Filter employees for the selected month:
   // Active employees are always shown.
@@ -110,6 +117,47 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
   const formatDayNum = (dayNum: number) => {
     return `${selectedMonth}-${dayNum < 10 ? '0' + dayNum : dayNum}`;
   };
+
+  // Precompute monthly resolved cells and per-employee totals (Present includes Mispunch days; Mispunch also tracked separately)
+  const matrixRows = displayedEmployees.map(emp => {
+    let presentCount = 0;
+    let mispunchCount = 0;
+    let halfDayCount = 0;
+    let leaveCount = 0;
+    let absentCount = 0;
+
+    const cells = daysArray.map(dayNum => {
+      const dayStr = formatDayNum(dayNum);
+      const resolved = resolveDayAttendance(emp, dayStr, todayStr);
+      if (resolved.isMispunch) {
+        mispunchCount += 1;
+        presentCount += 1;
+      } else if (resolved.status === 'present') {
+        presentCount += 1;
+      } else if (resolved.status === 'half-day') {
+        halfDayCount += 1;
+      } else if (resolved.status === 'leave') {
+        leaveCount += 1;
+      } else if (resolved.status === 'absent') {
+        absentCount += 1;
+      }
+      return { dayNum, dayStr, resolved };
+    });
+
+    return {
+      emp,
+      cells,
+      presentCount,
+      mispunchCount,
+      halfDayCount,
+      leaveCount,
+      absentCount
+    };
+  });
+
+  const monthlyMispunchTotal = matrixRows
+    .filter(row => row.emp.status !== 'inactive')
+    .reduce((sum, row) => sum + row.mispunchCount, 0);
 
   const statusColors: Record<AttendanceStatus, string> = {
     present: 'bg-emerald-500 text-white',
@@ -192,7 +240,7 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
       </div>
 
       {/* 2. Today's Dashboard Counters */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 sm:gap-6">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 sm:gap-5">
         {/* Total Staff */}
         <div className="bg-white rounded-[24px] p-5 border border-slate-100 shadow-sm">
           <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider block">{localizedText.activeTeam}</span>
@@ -202,13 +250,27 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
           </div>
         </div>
 
-        {/* Present Today */}
+        {/* Present Today (includes Mispunch check-ins) */}
         <div className="bg-emerald-50/50 border border-emerald-100 rounded-[24px] p-5 shadow-sm">
           <span className="text-[9px] font-bold text-emerald-600 uppercase tracking-wider block">{localizedText.presentToday}</span>
           <div className="mt-2 flex items-baseline gap-1">
             <span className="text-2xl font-black font-mono text-emerald-800">{(presentToday).toString().padStart(2, '0')}</span>
             <span className="text-xs text-emerald-500">/ {totalEmployees}</span>
           </div>
+        </div>
+
+        {/* Mispunches Today + Selected Month Total */}
+        <div className="bg-purple-50/60 border border-purple-200 rounded-[24px] p-5 shadow-sm">
+          <span className="text-[9px] font-bold text-purple-600 uppercase tracking-wider block">
+            {language === 'te' ? 'మిస్‌పంచ్‌లు' : 'Mispunches'}
+          </span>
+          <div className="mt-2 flex items-baseline gap-1.5">
+            <span className="text-2xl font-black font-mono text-purple-800">{mispunchToday.toString().padStart(2, '0')}</span>
+            <span className="text-xs text-purple-500">/ {totalEmployees} {language === 'te' ? 'ఈరోజు' : 'today'}</span>
+          </div>
+          <p className="text-[10px] font-semibold text-purple-600 mt-1">
+            {monthlyMispunchTotal} {language === 'te' ? `${selectedMonth} లో మొత్తం` : `total in ${selectedMonth}`}
+          </p>
         </div>
 
         {/* Leave Today */}
@@ -254,7 +316,7 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
           <table className="w-full text-left border-collapse table-fixed min-w-[800px]">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-100">
-                <th className="p-4 text-[10px] font-black uppercase tracking-wider text-slate-400 w-44">{localizedText.employeeCol}</th>
+                <th className="p-4 text-[10px] font-black uppercase tracking-wider text-slate-400 w-48">{localizedText.employeeCol}</th>
                 {daysArray.map(dayNum => (
                   <th key={dayNum} className="p-1 text-[10px] font-bold font-mono text-center text-slate-400 w-7">
                     {dayNum.toString().padStart(2, '0')}
@@ -263,14 +325,14 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {displayedEmployees.length === 0 ? (
+              {matrixRows.length === 0 ? (
                 <tr>
                   <td colSpan={daysArray.length + 1} className="p-8 text-center text-xs text-slate-400">
                     No active staff attendance records for this month.
                   </td>
                 </tr>
               ) : (
-                displayedEmployees.map(emp => (
+                matrixRows.map(({ emp, cells, presentCount, mispunchCount, halfDayCount, absentCount }) => (
                   <tr key={emp.id} className="hover:bg-slate-50/50">
                     <td className="p-4 truncate">
                       <p className="text-xs font-bold text-slate-800 leading-none flex items-center gap-1.5">
@@ -288,75 +350,52 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
                         )}
                       </p>
                       <span className="text-[9px] text-slate-400 font-medium font-mono mt-1 block">{emp.id}</span>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                        <span
+                          className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200"
+                          title="Present days this month (includes mispunch days)"
+                        >
+                          P:{presentCount}
+                        </span>
+                        <span
+                          className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${mispunchCount > 0 ? 'bg-purple-100 text-purple-800 border-purple-300' : 'bg-slate-50 text-slate-400 border-slate-200'}`}
+                          title={`Mispunches in ${selectedMonth}`}
+                        >
+                          M:{mispunchCount}
+                        </span>
+                        {halfDayCount > 0 && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                            H:{halfDayCount}
+                          </span>
+                        )}
+                        {absentCount > 0 && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
+                            A:{absentCount}
+                          </span>
+                        )}
+                      </div>
                     </td>
 
-                    {daysArray.map(dayNum => {
-                      const dayStr = formatDayNum(dayNum);
-                      const isPastDay = dayStr < todayStr;
-                      const isToday = dayStr === todayStr;
-                      const isEmployed = !emp.joiningDate || dayStr >= emp.joiningDate;
-
-                      // 1. Existing attendance record
-                      const rec = (emp.attendanceRecords || []).find(r => r.date === dayStr);
-                      // 2. Check checkInLogs
-                      const dayLog = (emp.checkInLogs || []).find(l => l.date === dayStr);
-                      // 3. Check approved leave requests
-                      const leaveReq = (emp.leaveRequests || []).find(r =>
-                        (r.status || '').toLowerCase() === 'approved' && r.fromDate <= dayStr && r.toDate >= dayStr
-                      );
-                      // 4. Check approved mispunch
-                      const mispunchReq = (emp.missedPunchRequests || []).find(m =>
-                        (m.status || '').toLowerCase() === 'approved' && m.missedDate === dayStr
-                      );
-                      // 5. Check Duty Roster Weekoff
-                      const rosterShift = (emp.shifts || []).find(s => s.shiftDate === dayStr);
-                      const isRosterOff = rosterShift && (rosterShift.shiftLabel === 'Off' || rosterShift.shiftLabel?.toLowerCase().includes('off'));
-
-                      let status: AttendanceStatus | 'blank' = 'blank';
-
-                      if (rec && rec.status) {
-                        const inT = rec.checkInTime || dayLog?.checkInTime;
-                        const outT = rec.checkOutTime || dayLog?.checkOutTime;
-                        let h = dayLog?.totalHours ?? null;
-                        if (h === null && inT && outT) {
-                          const [ih, im] = inT.split(':').map(Number);
-                          const [oh, om] = outT.split(':').map(Number);
-                          h = (oh + om / 60) - (ih + im / 60);
-                        }
-                        // If employee completed 8 hours of work (or >= 7.8 hrs), they are PRESENT
-                        if (h !== null && h >= 7.8 && !leaveReq) {
-                          status = 'present';
-                        } else {
-                          status = (rec.status || 'present').toLowerCase() as AttendanceStatus;
-                        }
-                      } else if (leaveReq) {
-                        status = leaveReq.type === 'weekoff' ? 'weekoff' : 'leave';
-                      } else if (isRosterOff) {
-                        status = 'weekoff';
-                      } else if (mispunchReq) {
-                        status = 'present';
-                      } else if (dayLog && dayLog.checkInTime) {
-                        status = dayLog.totalHours && dayLog.totalHours < 4 ? 'half-day' : 'present';
-                      } else if (isToday && emp.isCheckedIn) {
-                        status = 'present';
-                      } else if (isPastDay && isEmployed) {
-                        // COMPANY RULE: Unworked past day with no punch/leave/weekoff -> AUTOMATICALLY ABSENT!
-                        status = 'absent';
-                      }
+                    {cells.map(({ dayNum, dayStr, resolved }) => {
+                      const status = resolved.status;
+                      const penaltyRing = resolved.isMispunch && resolved.isHalfDayPenalty ? 'ring-2 ring-amber-400' : '';
+                      const tooltip = resolved.isMispunch
+                        ? `${emp.name}: ${dayStr} - MISPUNCH${resolved.isHalfDayPenalty ? ' (Half-Day Penalty Applied)' : ''} (Counted as Present + Mispunch)`
+                        : `${emp.name}: ${dayStr} - ${status.toUpperCase()}`;
 
                       // Render grid square
                       return (
                         <td key={dayNum} className="p-1 text-center" onClick={() => setEditTarget({ empId: emp.id, date: dayStr, status })}>
                           <div
-                            className={`w-5 h-5 mx-auto rounded-sm flex items-center justify-center text-[8px] font-bold font-sans cursor-pointer hover:ring-2 hover:ring-teal-400 ${status === 'present' ? 'bg-emerald-500 text-white' :
-                                status === 'absent' ? 'bg-rose-500 text-white' :
-                                  status === 'leave' ? 'bg-blue-500 text-white' :
-                                    status === 'half-day' ? 'bg-amber-500 text-white' :
-                                      status === 'mispunch' ? 'bg-purple-500 text-white' :
-                                        status === 'weekoff' ? 'bg-slate-200 text-slate-700 font-black' :
-                                          'bg-slate-50 text-transparent'
+                            className={`w-5 h-5 mx-auto rounded-sm flex items-center justify-center text-[8px] font-bold font-sans cursor-pointer hover:ring-2 hover:ring-teal-400 ${penaltyRing} ${status === 'present' ? 'bg-emerald-500 text-white' :
+                              status === 'absent' ? 'bg-rose-500 text-white' :
+                                status === 'leave' ? 'bg-blue-500 text-white' :
+                                  status === 'half-day' ? 'bg-amber-500 text-white' :
+                                    status === 'mispunch' ? 'bg-purple-500 text-white' :
+                                      status === 'weekoff' ? 'bg-slate-200 text-slate-700 font-black' :
+                                        'bg-slate-50 text-transparent'
                               }`}
-                            title={`${emp.name}: ${dayStr} - ${status.toUpperCase()}`}
+                            title={tooltip}
                           >
                             {status === 'present' ? 'P' :
                               status === 'absent' ? 'A' :
@@ -412,11 +451,10 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
         const emp = employees.find(e => e.id === editTarget.empId);
         if (!emp) return null;
 
-        const log = (emp.checkInLogs || []).find(l => l.date === editTarget.date);
-        const rec = (emp.attendanceRecords || []).find(r => r.date === editTarget.date);
-        const leaveReq = (emp.leaveRequests || []).find(r =>
-          (r.status || '').toLowerCase() === 'approved' && r.fromDate <= editTarget.date && r.toDate >= editTarget.date
-        );
+        const resolvedDay = resolveDayAttendance(emp, editTarget.date, todayStr);
+        const log = resolvedDay.log;
+        const rec = resolvedDay.rec;
+        const leaveReq = resolvedDay.leaveReq;
 
         // Shift info lookup
         const assignedShift = (emp.shifts || []).find(s => s.shiftDate === editTarget.date);
@@ -424,18 +462,20 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
           ? `${assignedShift.shiftLabel || 'Shift'}: ${assignedShift.shiftStart} - ${assignedShift.shiftEnd}`
           : 'Standard Duty Roster';
 
-        const punchInTime = log?.checkInTime || rec?.checkInTime || null;
-        const punchOutTime = log?.checkOutTime || rec?.checkOutTime || null;
-        let totalHours = log?.totalHours ?? null;
-        if (totalHours === null && punchInTime && punchOutTime) {
-          const [ih, im] = punchInTime.split(':').map(Number);
-          const [oh, om] = punchOutTime.split(':').map(Number);
-          totalHours = Math.round(((oh + om / 60) - (ih + im / 60)) * 100) / 100;
-        }
+        const punchInTime = resolvedDay.punchInTime;
+        const punchOutTime = resolvedDay.punchOutTime;
+        const totalHours = resolvedDay.totalHours;
 
-        // If employee completed 8 hours of work (or >= 7.8 hrs), they are PRESENT
-        const isFullDayWorked = punchInTime && punchOutTime && totalHours !== null && totalHours >= 7.8 && !leaveReq;
-        const currentEffectiveStatus = isFullDayWorked ? 'present' : ((editTarget.status || '').toLowerCase() as AttendanceStatus);
+        const isFullDayWorked = resolvedDay.isFullDayWorked;
+        const isMispunchDay = resolvedDay.isMispunch;
+        const empMonthlyMispunches =
+          matrixRows.find(r => r.emp.id === emp.id)?.mispunchCount ?? 0;
+
+        const currentEffectiveStatus = isMispunchDay
+          ? 'mispunch'
+          : isFullDayWorked
+            ? 'present'
+            : ((editTarget.status || '').toLowerCase() as AttendanceStatus);
         const isOpenSession = punchInTime && !punchOutTime;
         const isAbsent = currentEffectiveStatus === 'absent';
         const isLeave = currentEffectiveStatus === 'leave' || !!leaveReq;
@@ -481,8 +521,47 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
 
               {/* Status Rationale & Policy Clarity Banner */}
               {(() => {
-                const note = (rec?.punchNote || log?.punchNote || '').trim();
+                const note = resolvedDay.combinedNote;
                 const lowerNote = note.toLowerCase();
+
+                // 0. Mispunch Day (always surfaces Purple Mispunch rationale; counts as Present + Mispunch)
+                if (isMispunchDay) {
+                  return (
+                    <div className="bg-purple-50 border border-purple-200 rounded-2xl p-4 text-xs text-purple-900 space-y-1.5 shadow-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-bold text-sm text-purple-800">
+                          <FileWarning className="w-4 h-4 text-purple-600 shrink-0" />
+                          <span>
+                            Mispunch Recorded {resolvedDay.isHalfDayPenalty ? '— Half-Day Deduction Applied' : '— Counted as Present'}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-purple-200 text-purple-800 shrink-0">
+                          {empMonthlyMispunches} in {selectedMonth}
+                        </span>
+                      </div>
+                      <p className="text-purple-800 text-[11px] leading-relaxed">
+                        This employee had a mispunch on <strong>{editTarget.date}</strong>. It is flagged as <strong>Mispunch (M)</strong> in the matrix and counted toward both <strong>Present</strong> attendance and <strong>Mispunches</strong>.
+                        {resolvedDay.isHalfDayPenalty
+                          ? ' Because this exceeded the 2 free monthly mispunches, a 0.5-Day Half-Day deduction applies.'
+                          : ' Monthly policy: 1st & 2nd mispunches are Grace (₹0 deduction); 3rd+ mispunches incur a 0.5-Day cut.'}
+                      </p>
+                      {resolvedDay.missedRequests.length > 0 && (
+                        <div className="space-y-1 mt-1">
+                          {resolvedDay.missedRequests.map(req => (
+                            <div key={req.id} className="text-[10px] bg-purple-100/70 px-2.5 py-1.5 rounded-lg border border-purple-200 text-purple-900">
+                              <strong>{req.punchType === 'in' ? 'Missed Punch-In' : 'Missed Punch-Out'}</strong> • Status: <strong className="uppercase">{req.status}</strong>{req.reason ? ` — ${req.reason}` : req.adminNote ? ` — ${req.adminNote}` : ''}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {note && (
+                        <p className="text-[10px] font-mono bg-purple-100/60 px-2.5 py-1.5 rounded-lg border border-purple-200 text-purple-900">
+                          Note: {note}
+                        </p>
+                      )}
+                    </div>
+                  );
+                }
 
                 // 1. Full 8-Hour Shift Completed -> GUARANTEED PRESENT (Zero deduction)
                 if (isFullDayWorked) {
@@ -727,8 +806,8 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
                         setEditTarget(null);
                       }}
                       className={`py-2 px-1 rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer border ${currentEffectiveStatus === statusOption
-                          ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
-                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                        ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                         }`}
                     >
                       {statusOption === 'half-day' ? 'Half' : statusOption === 'weekoff' ? 'Weekoff' : statusOption}

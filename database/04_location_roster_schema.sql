@@ -69,8 +69,11 @@ CREATE TABLE IF NOT EXISTS "sms_hrms_duty_roster" (
   "shift_end" TIME NOT NULL,
   "shift_label" VARCHAR(255),
   "notes" TEXT,
+  "color_class" VARCHAR(200),
+  "is_overnight" BOOLEAN DEFAULT FALSE,
   "is_published" BOOLEAN DEFAULT FALSE,
   "created_by" VARCHAR(255) REFERENCES "sms_hrms_employees"("id"),
   "created_at" TIMESTAMPTZ DEFAULT NOW(),
+  "updated_at" TIMESTAMPTZ DEFAULT NOW(),
   CONSTRAINT unique_roster_entry UNIQUE ("employee_id", "shift_date")
 );

@@ -234,6 +234,10 @@ export default function CheckInModule({
       // Punch-out: show confirmation prompt first
       setShowEndShiftConfirm(true);
     } else {
+      if (shiftWindow.isEarly) {
+        alert(shiftWindow.message || `Punch-in opens at ${shiftWindow.windowStartStr} (30 mins before shift start).`);
+        return;
+      }
       if (shiftWindow.isLate) {
         const todayStr = new Date().toISOString().split('T')[0];
         setMissedPunchType('in');
@@ -450,7 +454,11 @@ export default function CheckInModule({
           <button
             type="button"
             onClick={() => {
-              if (shiftWindow.isLate) {
+              if (shiftWindow.isEarly) {
+        alert(shiftWindow.message || `Punch-in opens at ${shiftWindow.windowStartStr} (30 mins before shift start).`);
+        return;
+      }
+      if (shiftWindow.isLate) {
                 const todayStr = new Date().toISOString().split('T')[0];
                 setMissedPunchType('in');
                 setMissedPunchDate(todayStr);
@@ -1153,7 +1161,11 @@ export default function CheckInModule({
                 type="button"
                 disabled={isProcessing}
                 onClick={async () => {
-                  if (shiftWindow.isLate) {
+                  if (shiftWindow.isEarly) {
+        alert(shiftWindow.message || `Punch-in opens at ${shiftWindow.windowStartStr} (30 mins before shift start).`);
+        return;
+      }
+      if (shiftWindow.isLate) {
                     alert(language === 'te' 
                       ? `షిఫ్ట్ పంచ్-ఇన్ సమయం (${shiftWindow.cutoffTime}) దాటిపోయింది. దయచేసి మిస్డ్ పంచ్ అప్లై చేయండి.`
                       : `The 30-minute punch-in window from your shift start has expired (${shiftWindow.cutoffTime}). Please apply for a Missed Punch.`);

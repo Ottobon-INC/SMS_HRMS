@@ -1,9 +1,10 @@
 import { supabase } from '../supabase-client';
 import { DB_TABLES } from '../../core/database.tables';
-import { Employee, Payslip } from '../../types';
+import { Employee, Payslip, AdvanceSlipDetail } from '../../types';
 import { decrementInstallment } from './advance-service';
 import { fetchPayrollConfig, PayrollConfig } from './payroll-config-service';
 import { computeAttendanceStats } from '../utils/attendance-stats';
+import { buildAdvanceSlipDetail, resolveAdvancesForPayroll } from '../utils/advance-calculator';
 
 export function getTieredAllowances(basicSalary: number, config: PayrollConfig) {
   const tiers = config.payroll_tiers || [];
@@ -138,16 +139,20 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
     const dailyPay = stats.workingDays > 0 ? (basic / stats.workingDays) : 0;
 
     const existingPayslip = (emp.payslips || []).find(p => p.month === month);
+    if (existingPayslip?.isManuallyEdited) {
+      continue; // Preserve admin manual overrides during bulk runs
+    }
+
+    const resolvedAdv = resolveAdvancesForPayroll(emp.advanceRequests || [], month, basic, existingPayslip);
+
     if (existingPayslip) {
-      if (existingPayslip.isManuallyEdited) {
-        continue; // Preserve admin manual overrides during bulk runs
-      }
       const existingLop = (existingPayslip.deductions || []).find(d => d.nameKey === 'lossOfPay')?.amount ?? 0;
       const expectedLop = stats.lopDays > 0 ? Math.round(stats.lopDays * 1 * dailyPay) : 0;
       const existingAbsent = (existingPayslip.deductions || []).find(d => d.nameKey === 'absentPenalty')?.amount ?? 0;
       const expectedAbsent = stats.absentDays > 0 ? Math.round(stats.absentDays * 2 * dailyPay) : 0;
       const existingMissed = (existingPayslip.deductions || []).find(d => d.nameKey === 'missedPunchPenalty')?.amount ?? 0;
       const expectedMissed = (stats.missedPunchPenaltyHalfDays || 0) > 0 ? Math.round(stats.missedPunchPenaltyHalfDays * 0.5 * dailyPay) : 0;
+      const existingAdvAmount = existingPayslip.advanceMoneyTaken ? Number(existingPayslip.advanceMoneyAmount || 0) : 0;
 
       const isOutOfSync =
         existingPayslip.workingDays !== stats.workingDays ||
@@ -158,31 +163,19 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
         existingPayslip.halfDays !== stats.halfDays ||
         existingLop !== expectedLop ||
         existingAbsent !== expectedAbsent ||
-        existingMissed !== expectedMissed;
+        existingMissed !== expectedMissed ||
+        existingAdvAmount !== resolvedAdv.totalCut;
 
       if (!isOutOfSync) {
         continue; // Payslip is already fully up-to-date
       }
       console.log(`Updating out-of-sync payslip for ${emp.name} (${month})`);
     }
-    // Installment-based advance deduction
-    // Only deduct active advances with installments remaining
-    const activeAdvances = (emp.advanceRequests || []).filter(
-      a => a.status === 'approved' && (a.installmentsRemaining ?? 0) > 0
-    );
-
-    let advanceInstallmentTotal = 0;
-    const advanceIds: string[] = [];
-
-    for (const adv of activeAdvances) {
-      const installment = adv.monthlyInstallment ?? Math.ceil(adv.amount / (adv.repaymentMonths ?? 2));
-      advanceInstallmentTotal += installment;
-      advanceIds.push(adv.id);
-      deductions.push({
-        nameKey: adv.advanceType === 'medical' ? 'advanceInstallment_medical' : 'advanceInstallment_salary',
-        amount: installment
-      });
-    }
+    // Installment-based advance deduction (Amount ÷ Months, capped to remaining balance)
+    const advanceInstallmentTotal = resolvedAdv.totalCut;
+    const deductedAdvances = resolvedAdv.deductionsToDecrement;
+    const advanceDetails: AdvanceSlipDetail[] = resolvedAdv.advanceDetails;
+    deductions.push(...resolvedAdv.deductionItems);
 
     // Loss of Pay (LOP) deduction: 1 day salary cut per approved LOP day
     if (stats.lopDays > 0) {
@@ -230,17 +223,16 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
         pfUan: emp.pfUan || '',
         esiNo: emp.esiNo || '',
         bankDetails: emp.bankDetails,
-        customFields: emp.customPayrollFields || []
+        customFields: emp.customPayrollFields || [],
+        advanceDetails
       }
     };
 
     await savePayslipToSupabase(emp.id, payslip);
 
-    // Decrement installments counter for each active advance only if this was a new payslip
-    if (!existingPayslip) {
-      for (const advId of advanceIds) {
-        await decrementInstallment(advId);
-      }
+    // Decrement installments counter & update paid/remaining balance for newly deducted advances
+    for (const item of deductedAdvances) {
+      await decrementInstallment(item.id, month, item.amount);
     }
   }
 }
