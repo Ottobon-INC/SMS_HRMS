@@ -2,7 +2,7 @@ import { supabase } from '../supabase-client';
 import { DB_TABLES } from '../../core/database.tables';
 import { AdvanceType, RepaymentTimeline } from '../../types';
 import { calculateMonthlyEmi, clampRepaymentMonths } from '../utils/advance-calculator';
-import { getIstMonthStr } from '../utils';
+import { getIstDateStr, getIstMonthStr } from '../utils';
 
 export interface AdminCreateAdvanceInput {
   empId: string;
@@ -13,16 +13,21 @@ export interface AdminCreateAdvanceInput {
   reason?: string;
   adminNote?: string;
   addedBy?: string;
+  takenDate?: string;
+  emiStartMonth?: string;
 }
 
 export interface UpdateAdvancePaymentInput {
+  amount?: number;
   paidAmount?: number;
   repaymentMonths?: RepaymentTimeline;
   adminNote?: string;
   markCleared?: boolean;
+  takenDate?: string;
+  emiStartMonth?: string;
 }
 
-async function callAdvanceApi(path: string, method: 'POST' | 'PATCH', body: any): Promise<boolean> {
+async function callAdvanceApi(path: string, method: 'POST' | 'PATCH' | 'DELETE', body?: any): Promise<boolean> {
   if (typeof window === 'undefined') return false;
   const token = localStorage.getItem('hrms_auth_token');
   if (!token) return false;
@@ -31,14 +36,15 @@ async function callAdvanceApi(path: string, method: 'POST' | 'PATCH', body: any)
     const res = await fetch(path, {
       method,
       headers: {
-        'Content-Type': 'application/json',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         Authorization: `Bearer ${token}`
       },
-      body: JSON.stringify(body)
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {})
     });
     if (res.ok) return true;
+    if (res.status === 404) return false;
     const errJson = await res.json().catch(() => ({}));
-    if (res.status === 401 || res.status === 403 || res.status === 400 || res.status === 404) {
+    if (res.status === 401 || res.status === 403 || res.status === 400) {
       throw new Error(errJson.error || 'Advance request failed');
     }
     if (res.status === 500 && errJson.error) {
@@ -90,6 +96,7 @@ export async function submitAdvanceRequest(
 
   const months = clampRepaymentMonths(repaymentMonths);
   const monthlyInstallment = calculateMonthlyEmi(amount, months);
+  const todayIst = getIstDateStr();
   const fullPayload = {
     employee_id: empId,
     amount,
@@ -100,12 +107,14 @@ export async function submitAdvanceRequest(
     installments_remaining: months,
     paid_amount: 0,
     remaining_amount: amount,
+    taken_date: todayIst,
+    emi_start_month: todayIst.slice(0, 7),
     advance_type: type
   };
 
   let { error } = await supabase.from(DB_TABLES.ADVANCE_REQUESTS).insert([fullPayload]);
   if (error) {
-    const { paid_amount, remaining_amount, ...legacyPayload } = fullPayload;
+    const { taken_date, emi_start_month, paid_amount, remaining_amount, ...legacyPayload } = fullPayload;
     const retry = await supabase.from(DB_TABLES.ADVANCE_REQUESTS).insert([legacyPayload]);
     error = retry.error;
   }
@@ -120,25 +129,34 @@ export async function createAdminAdvance(input: AdminCreateAdvanceInput): Promis
   const schedule = buildScheduleFields(input.amount, input.repaymentMonths, input.paidAmount ?? 0);
   const nowIso = new Date().toISOString();
   const currentMonth = getIstMonthStr();
+  const takenDate = input.takenDate || getIstDateStr();
+  const emiStartMonth = input.emiStartMonth || takenDate.slice(0, 7);
 
-  const { error } = await supabase
-    .from(DB_TABLES.ADVANCE_REQUESTS)
-    .insert([{
-      employee_id: input.empId,
-      amount: schedule.amount,
-      reason: input.reason?.trim() || (input.advanceType === 'medical' ? 'Medical Advance (Admin Entry)' : 'Salary Advance (Admin Entry)'),
-      advance_type: input.advanceType,
-      status: schedule.status,
-      repayment_months: schedule.repayment_months,
-      monthly_installment: schedule.monthly_installment,
-      installments_remaining: schedule.installments_remaining,
-      paid_amount: schedule.paid_amount,
-      remaining_amount: schedule.remaining_amount,
-      admin_note: input.adminNote?.trim() || null,
-      added_by: input.addedBy || 'ADMIN',
-      approved_at: nowIso,
-      ...(schedule.status === 'deducted' ? { deducted_in_month: currentMonth } : {})
-    }]);
+  const rowPayload = {
+    employee_id: input.empId,
+    amount: schedule.amount,
+    reason: input.reason?.trim() || (input.advanceType === 'medical' ? 'Medical Advance (Admin Entry)' : 'Salary Advance (Admin Entry)'),
+    advance_type: input.advanceType,
+    status: schedule.status,
+    repayment_months: schedule.repayment_months,
+    monthly_installment: schedule.monthly_installment,
+    installments_remaining: schedule.installments_remaining,
+    paid_amount: schedule.paid_amount,
+    remaining_amount: schedule.remaining_amount,
+    admin_note: input.adminNote?.trim() || null,
+    added_by: input.addedBy || 'ADMIN',
+    approved_at: nowIso,
+    taken_date: takenDate,
+    emi_start_month: emiStartMonth,
+    ...(schedule.status === 'deducted' ? { deducted_in_month: currentMonth } : {})
+  };
+
+  let { error } = await supabase.from(DB_TABLES.ADVANCE_REQUESTS).insert([rowPayload]);
+  if (error) {
+    const { taken_date, emi_start_month, ...legacyRow } = rowPayload;
+    const retry = await supabase.from(DB_TABLES.ADVANCE_REQUESTS).insert([legacyRow]);
+    error = retry.error;
+  }
 
   if (error) throw error;
 }
@@ -146,12 +164,14 @@ export async function createAdminAdvance(input: AdminCreateAdvanceInput): Promis
 export async function approveAdvance(
   requestId: string,
   repaymentMonths?: RepaymentTimeline,
-  adminNote?: string
+  adminNote?: string,
+  emiStartMonth?: string
 ): Promise<void> {
   const handledByApi = await callAdvanceApi(`/api/hrms/advances/${requestId}/decision`, 'PATCH', {
     action: 'approve',
     repaymentMonths,
-    adminNote
+    adminNote,
+    emiStartMonth
   });
   if (handledByApi) return;
 
@@ -164,20 +184,28 @@ export async function approveAdvance(
 
   const targetMonths = repaymentMonths ?? existing?.repayment_months ?? 1;
   const schedule = buildScheduleFields(existing.amount, targetMonths, existing.paid_amount ?? 0);
+  const takenDate = existing.taken_date || (existing.submitted_at ? new Date(existing.submitted_at).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) : getIstDateStr());
+  const cleanStart = emiStartMonth || existing.emi_start_month || takenDate.slice(0, 7);
 
-  const { error } = await supabase
-    .from(DB_TABLES.ADVANCE_REQUESTS)
-    .update({
-      status: schedule.status,
-      repayment_months: schedule.repayment_months,
-      monthly_installment: schedule.monthly_installment,
-      installments_remaining: schedule.installments_remaining,
-      paid_amount: schedule.paid_amount,
-      remaining_amount: schedule.remaining_amount,
-      approved_at: new Date().toISOString(),
-      ...(adminNote !== undefined ? { admin_note: adminNote.trim() || null } : {})
-    })
-    .eq('id', requestId);
+  const updPayload = {
+    status: schedule.status,
+    repayment_months: schedule.repayment_months,
+    monthly_installment: schedule.monthly_installment,
+    installments_remaining: schedule.installments_remaining,
+    paid_amount: schedule.paid_amount,
+    remaining_amount: schedule.remaining_amount,
+    approved_at: new Date().toISOString(),
+    taken_date: takenDate,
+    emi_start_month: cleanStart,
+    ...(adminNote !== undefined ? { admin_note: adminNote.trim() || null } : {})
+  };
+
+  let { error } = await supabase.from(DB_TABLES.ADVANCE_REQUESTS).update(updPayload).eq('id', requestId);
+  if (error) {
+    const { taken_date, emi_start_month, ...legacyUpd } = updPayload;
+    const retry = await supabase.from(DB_TABLES.ADVANCE_REQUESTS).update(legacyUpd).eq('id', requestId);
+    error = retry.error;
+  }
 
   if (error) throw error;
 }
@@ -214,30 +242,52 @@ export async function updateAdvancePayment(requestId: string, updates: UpdateAdv
     .single();
   if (fetchErr) throw fetchErr;
 
+  const targetAmount = updates.amount !== undefined && updates.amount > 0 ? updates.amount : Number(existing.amount);
   const targetMonths = updates.repaymentMonths ?? existing?.repayment_months ?? 1;
   const targetPaid = updates.markCleared
-    ? Number(existing.amount)
+    ? targetAmount
     : updates.paidAmount !== undefined
       ? updates.paidAmount
       : Number(existing.paid_amount ?? 0);
 
-  const schedule = buildScheduleFields(existing.amount, targetMonths, targetPaid);
+  const schedule = buildScheduleFields(targetAmount, targetMonths, targetPaid);
 
-  const { error } = await supabase
-    .from(DB_TABLES.ADVANCE_REQUESTS)
-    .update({
-      repayment_months: schedule.repayment_months,
-      monthly_installment: schedule.monthly_installment,
-      installments_remaining: schedule.installments_remaining,
-      paid_amount: schedule.paid_amount,
-      remaining_amount: schedule.remaining_amount,
-      status: schedule.status,
-      ...(schedule.status === 'deducted' ? { deducted_in_month: getIstMonthStr() } : {}),
-      ...(updates.adminNote !== undefined ? { admin_note: updates.adminNote.trim() || null } : {})
-    })
-    .eq('id', requestId);
+  const updPayload = {
+    amount: schedule.amount,
+    repayment_months: schedule.repayment_months,
+    monthly_installment: schedule.monthly_installment,
+    installments_remaining: schedule.installments_remaining,
+    paid_amount: schedule.paid_amount,
+    remaining_amount: schedule.remaining_amount,
+    status: schedule.status,
+    ...(updates.takenDate ? { taken_date: updates.takenDate } : {}),
+    ...(updates.emiStartMonth ? { emi_start_month: updates.emiStartMonth } : {}),
+    ...(schedule.status === 'deducted' ? { deducted_in_month: getIstMonthStr() } : { deducted_in_month: null }),
+    ...(updates.adminNote !== undefined ? { admin_note: updates.adminNote.trim() || null } : {})
+  };
+
+  let { error } = await supabase.from(DB_TABLES.ADVANCE_REQUESTS).update(updPayload).eq('id', requestId);
+  if (error) {
+    const { taken_date, emi_start_month, ...legacyUpd } = updPayload;
+    const retry = await supabase.from(DB_TABLES.ADVANCE_REQUESTS).update(legacyUpd).eq('id', requestId);
+    error = retry.error;
+  }
 
   if (error) throw error;
+}
+
+export async function deleteAdvance(requestId: string): Promise<void> {
+  const { error } = await supabase
+    .from(DB_TABLES.ADVANCE_REQUESTS)
+    .delete()
+    .eq('id', requestId);
+
+  if (!error) return;
+
+  const handledByApi = await callAdvanceApi(`/api/hrms/advances/${requestId}`, 'DELETE');
+  if (handledByApi) return;
+
+  throw error;
 }
 
 /**
@@ -258,7 +308,6 @@ export async function decrementInstallment(
     .single();
 
   if (fullSelect.error) {
-    // Graceful fallback if SQL migration 11 hasn't been executed yet
     const legacySelect = await supabase
       .from(DB_TABLES.ADVANCE_REQUESTS)
       .select('amount, repayment_months, monthly_installment, installments_remaining')

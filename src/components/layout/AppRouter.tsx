@@ -72,7 +72,7 @@ interface AppRouterProps {
   onRejectLeave: (reqId: string, note?: string) => Promise<void>;
   onDeleteLeave?: (reqId: string, empId?: string) => Promise<void>;
   onSubmitAdvance: (empId: string, amount: number, reason: string, repaymentMonths?: RepaymentTimeline, type?: AdvanceType) => Promise<void>;
-  onApproveAdvance: (advId: string, repaymentMonths?: RepaymentTimeline, adminNote?: string) => Promise<void>;
+  onApproveAdvance: (advId: string, repaymentMonths?: RepaymentTimeline, adminNote?: string, emiStartMonth?: string) => Promise<void>;
   onRejectAdvance: (advId: string, adminNote?: string) => Promise<void>;
   onCreateAdminAdvance?: (input: {
     empId: string;
@@ -83,22 +83,41 @@ interface AppRouterProps {
     reason?: string;
     adminNote?: string;
     addedBy?: string;
+    takenDate?: string;
+    emiStartMonth?: string;
   }) => Promise<void>;
   onUpdateAdvancePayment?: (advId: string, updates: {
+    amount?: number;
     paidAmount?: number;
     repaymentMonths?: RepaymentTimeline;
     adminNote?: string;
     markCleared?: boolean;
+    takenDate?: string;
+    emiStartMonth?: string;
   }) => Promise<void>;
+  onDeleteAdvance?: (advId: string) => Promise<void>;
   onAddEmployee: (emp: any) => Promise<void>;
   onUpdateEmployee: (id: string, fields: Partial<Employee>) => Promise<void>;
   onDeleteEmployee: (id: string) => Promise<void>;
   onUpdateBalances: (empId: string, balances: LeaveBalance) => Promise<void>;
   onUpdateAttendance: (employeeId: string, date: string, status: any, checkInTime?: string, checkOutTime?: string, sessionNumber?: number) => Promise<void>;
+  onAdminOverrideAttendance?: (input: {
+    empId: string;
+    date: string;
+    status: any;
+    checkInTime?: string | null;
+    checkOutTime?: string | null;
+    punchNote?: string | null;
+    sessionId?: string;
+    consolidateSessions?: boolean;
+    isAdminOverride?: boolean;
+  }) => Promise<void>;
+  onDeleteAttendanceRecord?: (params: { recordId?: string; empId?: string; date?: string }) => Promise<void>;
   onForceCloseSession: (employeeId: string, date: string, sessionNumber?: number) => Promise<void>;
   onRunBulkPayroll: (month: string) => Promise<void>;
   onGenerateSinglePayslip: (...args: any[]) => Promise<void>;
   onUpdatePayslip: (empId: string, payslip: Payslip) => Promise<void>;
+  onDeletePayslip?: (empId: string, month: string, payslipId?: string) => Promise<void>;
   onCreateTask: (task: any) => Promise<void>;
   onUpdateTask: (id: string, updates: any) => Promise<void>;
   onDeleteTask: (id: string) => Promise<void>;
@@ -125,15 +144,19 @@ export const AppRouter: React.FC<AppRouterProps> = ({
   onRejectAdvance,
   onCreateAdminAdvance,
   onUpdateAdvancePayment,
+  onDeleteAdvance,
   onAddEmployee,
   onUpdateEmployee,
   onDeleteEmployee,
   onUpdateBalances,
   onUpdateAttendance,
+  onAdminOverrideAttendance,
+  onDeleteAttendanceRecord,
   onForceCloseSession,
   onRunBulkPayroll,
   onGenerateSinglePayslip,
   onUpdatePayslip,
+  onDeletePayslip,
   onCreateTask,
   onUpdateTask,
   onDeleteTask,
@@ -245,6 +268,7 @@ export const AppRouter: React.FC<AppRouterProps> = ({
           attendanceRecords={currentUser.attendanceRecords || []}
           leaveRequests={currentUser.leaveRequests || []}
           missedPunchRequests={currentUser.missedPunchRequests || []}
+          shifts={currentUser.shifts || []}
         />
       );
 
@@ -280,6 +304,8 @@ export const AppRouter: React.FC<AppRouterProps> = ({
           language={language}
           employees={employees}
           onUpdateAttendance={onUpdateAttendance}
+          onAdminOverrideAttendance={onAdminOverrideAttendance}
+          onDeleteAttendanceRecord={onDeleteAttendanceRecord}
           onForceCloseSession={onForceCloseSession}
         />
       );
@@ -319,6 +345,7 @@ export const AppRouter: React.FC<AppRouterProps> = ({
           onReject={onRejectAdvance}
           onCreateAdvance={onCreateAdminAdvance}
           onUpdatePayment={onUpdateAdvancePayment}
+          onDeleteAdvance={onDeleteAdvance}
         />
       );
     case 'adminPayroll':
@@ -329,6 +356,7 @@ export const AppRouter: React.FC<AppRouterProps> = ({
           onRunBulkPayroll={onRunBulkPayroll}
           onGenerateSinglePayslip={onGenerateSinglePayslip}
           onUpdatePayslip={onUpdatePayslip}
+          onDeletePayslip={onDeletePayslip}
           onUpdateEmployee={onUpdateEmployee}
         />
       );

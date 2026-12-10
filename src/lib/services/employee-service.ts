@@ -197,20 +197,27 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
     // Map attendance records and check-in logs
     const empAtt = attendanceList.filter(a => a.employee_id === emp.id);
     const attendanceRecords: AttendanceRecord[] = empAtt.map(a => {
+      const isOverride = Boolean(a.is_admin_override);
       let recStatus = (a.status || 'present').toLowerCase() as AttendanceStatus;
-      // If employee worked full 8 hours (or >= 7.8 hrs, including overnight shifts), they completed full shift -> guaranteed PRESENT!
-      const hrs = computeWorkedHours(a.check_in_time, a.check_out_time);
-      if (hrs !== null && hrs >= 7.8) {
-        recStatus = 'present';
+      // If NOT an Admin manual override and employee completed >= 7.8 hrs (including overnight shifts), guarantee PRESENT!
+      if (!isOverride) {
+        const hrs = computeWorkedHours(a.check_in_time, a.check_out_time);
+        if (hrs !== null && hrs >= 7.8) {
+          recStatus = 'present';
+        }
       }
       return {
+        id: a.id,
         date: a.date,
         status: recStatus,
         note: a.check_in_time ? `Checked In: ${a.check_in_time}` : undefined,
         photoUrl: a.check_in_photo_url || undefined,
         punchNote: a.punch_note || undefined,
         checkInTime: a.check_in_time || undefined,
-        checkOutTime: a.check_out_time || undefined
+        checkOutTime: a.check_out_time || undefined,
+        sessionNumber: a.session_number ?? 1,
+        isAdminOverride: isOverride,
+        updatedBy: a.updated_by || undefined
       };
     });
 
@@ -232,7 +239,9 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
           checkOutPhotoUrl: a.check_out_photo_url || undefined,
           punchType: (a.punch_type || 'in_office') as import('../../types').PunchType,
           punchNote: a.punch_note || undefined,
-          sessionNumber: a.session_number || 1
+          sessionNumber: a.session_number || 1,
+          isAdminOverride: Boolean(a.is_admin_override),
+          updatedBy: a.updated_by || undefined
         };
 
       });
@@ -253,8 +262,7 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
 
     // Determine check-in status for today (IST)
     const todayStr = getIstDateStr();
-    const todayRecord = empAtt.find(a => a.date === todayStr);
-    const isCheckedIn = !!(todayRecord && todayRecord.check_in_time && !todayRecord.check_out_time);
+    const isCheckedIn = empAtt.some(a => a.date === todayStr && a.check_in_time && !a.check_out_time);
 
     // Map payslips sorted reverse-chronologically (latest month first)
     const empPayslips: Payslip[] = payrollList
@@ -346,6 +354,13 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
               ? 0
               : Math.max(0, amount - paidAmount);
 
+          const rawOriginTs = a.approved_at || a.submitted_at || a.created_at;
+          const fallbackTakenDate = rawOriginTs
+            ? new Date(rawOriginTs).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+            : undefined;
+          const takenDate = a.taken_date || fallbackTakenDate;
+          const emiStartMonth = a.emi_start_month || (takenDate ? takenDate.slice(0, 7) : undefined);
+
           return {
             id: a.id,
             advanceType: (a.advance_type || 'salary') as 'salary' | 'medical',
@@ -362,7 +377,9 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
             remainingAmount,
             adminNote: a.admin_note || undefined,
             addedBy: a.added_by || undefined,
-            lastDeductedMonth: a.last_deducted_month || undefined
+            lastDeductedMonth: a.last_deducted_month || undefined,
+            takenDate,
+            emiStartMonth
           };
         }),
       missedPunchRequests: missedPunchesList

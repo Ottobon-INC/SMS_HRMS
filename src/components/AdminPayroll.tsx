@@ -1,16 +1,25 @@
 import React, { useState } from 'react';
-import { Landmark, Play, CheckCircle2, User, HelpCircle, DollarSign, Plus } from 'lucide-react';
+import { Landmark, Play, CheckCircle2, User, HelpCircle, DollarSign, Plus, Wallet, CalendarDays } from 'lucide-react';
 import { Language, Employee, Payslip, AdvanceRequest } from '../types';
 import { translations } from '../translations';
 import PayrollModule from './PayrollModule';
 import { generateMonthOptions, formatMonth, getIstMonthStr } from '../lib/utils';
+import {
+  formatShortDate,
+  formatYYYYMM,
+  getAdvanceBalanceSnapshot,
+  getEffectiveEmiStartMonth,
+  getEffectiveTakenDate,
+  getNextInstallmentCut,
+} from '../lib/utils/advance-calculator';
 
 interface AdminPayrollProps {
   language: 'en' | 'te';
   employees: Employee[];
   onRunBulkPayroll: (month: string) => void;
-  onGenerateSinglePayslip: (employeeId: string, month: string, basicPay: number, hasExisting: boolean, approvedAdvances: AdvanceRequest[], attendanceRecords: any[], leaveRequests: any[], joiningDate?: string, missedPunchRequests?: any[], statutorySnapshot?: import('../types').StatutorySnapshot, existingPayslip?: Payslip) => void | Promise<void>;
+  onGenerateSinglePayslip: (employeeId: string, month: string, basicPay: number, hasExisting: boolean, approvedAdvances: AdvanceRequest[], attendanceRecords: any[], leaveRequests: any[], joiningDate?: string, missedPunchRequests?: any[], statutorySnapshot?: import('../types').StatutorySnapshot, existingPayslip?: Payslip, shifts?: import('../types').DutyRosterShift[]) => void | Promise<void>;
   onUpdatePayslip: (employeeId: string, updatedSlip: Payslip) => void | Promise<void>;
+  onDeletePayslip?: (employeeId: string, month: string, payslipId?: string) => void | Promise<void>;
   onUpdateEmployee?: (employeeId: string, updates: Partial<Employee>) => void | Promise<void>;
 }
 
@@ -20,6 +29,7 @@ export default function AdminPayroll({
   onRunBulkPayroll,
   onGenerateSinglePayslip,
   onUpdatePayslip,
+  onDeletePayslip,
   onUpdateEmployee
 }: AdminPayrollProps) {
   const t = translations[language];
@@ -70,6 +80,23 @@ export default function AdminPayroll({
       setShowNotification(`Error: ${error?.message || "Failed to save payslip."}`);
       setTimeout(() => setShowNotification(null), 6000);
       throw error;
+    }
+  };
+
+  const handleDeletePayslip = async (slip: Payslip) => {
+    if (!activeEmployee || !onDeletePayslip) return;
+    try {
+      await onDeletePayslip(activeEmployee.id, slip.month, slip.id);
+      setShowNotification(
+        language === 'te'
+          ? `${formatMonth(slip.month, language)} సాలరీ స్లిప్ తొలగించబడింది మరియు అడ్వాన్స్ EMI రివర్స్ చేయబడింది.`
+          : `Deleted ${formatMonth(slip.month, language)} payslip and rolled back any Advance EMI cuts.`
+      );
+      setTimeout(() => setShowNotification(null), 5000);
+    } catch (error: any) {
+      console.error(error);
+      setShowNotification(`Error: ${error?.message || "Failed to delete payslip."}`);
+      setTimeout(() => setShowNotification(null), 6000);
     }
   };
 
@@ -248,7 +275,8 @@ export default function AdminPayroll({
                         bankDetails: activeEmployee.bankDetails,
                         customFields: activeEmployee.customPayrollFields || []
                       },
-                      existingSlip
+                      existingSlip,
+                      activeEmployee.shifts || []
                     );
                     setShowNotification(language === 'te' ? 'సాలరీ స్లిప్ సృష్టించబడింది!' : 'Successfully generated individual payslip!');
                   } catch (err: any) {
@@ -268,6 +296,115 @@ export default function AdminPayroll({
               </button>
             </div>
 
+            {/* Advance & EMI Schedule Clarity Card for Selected Employee & Target Month */}
+            {(() => {
+              const nonRejectedAdvances = (activeEmployee.advanceRequests || []).filter(
+                (a) => a.status !== 'rejected' && a.amount > 0
+              );
+              if (nonRejectedAdvances.length === 0) return null;
+
+              const targetExistingSlip = (activeEmployee.payslips || []).find(
+                (p) => p.month === singlePayrollMonth
+              );
+              const totalCutThisMonth = nonRejectedAdvances
+                .filter((a) => a.status === 'approved' || a.status === 'deducted')
+                .reduce(
+                  (sum, a) => sum + getNextInstallmentCut(a, singlePayrollMonth, targetExistingSlip),
+                  0
+                );
+
+              return (
+                <div className="bg-teal-50/50 border border-teal-100 rounded-2xl p-4 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Wallet className="w-4 h-4 text-teal-600 shrink-0" />
+                      <div>
+                        <h4 className="text-xs font-extrabold text-teal-900">
+                          {language === 'te'
+                            ? `జీతం అడ్వాన్స్ & EMI షెడ్యూల్ (${formatMonth(singlePayrollMonth, language)})`
+                            : `Advance & EMI Schedule Clarity (${formatMonth(singlePayrollMonth, language)})`}
+                        </h4>
+                        <p className="text-[10px] text-teal-700/80 font-medium">
+                          {language === 'te'
+                            ? 'అడ్వాన్స్ తీసుకున్న తేదీ, EMI ప్రారంభ నెల మరియు ఈ నెల బేసిక్ పే నుండి కట్ అయ్యే మొత్తం.'
+                            : 'Shows advance taken date, EMI start month, given/remaining balance, and exact Basic Pay cut for the selected month.'}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="inline-flex items-center px-3 py-1 rounded-xl bg-white border border-teal-200 text-xs font-extrabold text-teal-800 shrink-0">
+                      {language === 'te' ? 'ఈ నెల కట్:' : `${formatYYYYMM(singlePayrollMonth)} Cut:`} ₹{totalCutThisMonth.toLocaleString()}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {nonRejectedAdvances.map((adv) => {
+                      const snap = getAdvanceBalanceSnapshot(adv);
+                      const takenDate = getEffectiveTakenDate(adv);
+                      const startMonth = getEffectiveEmiStartMonth(adv);
+                      const cutNow =
+                        adv.status === 'approved' || adv.status === 'deducted'
+                          ? getNextInstallmentCut(adv, singlePayrollMonth, targetExistingSlip)
+                          : 0;
+                      const isPending = adv.status === 'pending';
+                      const startsLater = !isPending && startMonth > singlePayrollMonth && cutNow === 0 && snap.remainingAmount > 0;
+
+                      return (
+                        <div
+                          key={adv.id}
+                          className="bg-white border border-teal-100 rounded-xl p-3 flex flex-col gap-1.5 text-[11px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-extrabold text-slate-800">
+                              {adv.advanceType === 'medical' ? 'Medical Advance' : 'Salary Advance'} • ₹{snap.amount.toLocaleString()}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[9px] font-bold uppercase ${
+                                isPending
+                                  ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                                  : adv.status === 'deducted' || snap.remainingAmount === 0
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-teal-50 text-teal-700 border border-teal-200'
+                              }`}
+                            >
+                              {isPending ? 'Pending Approval' : snap.remainingAmount === 0 ? 'Cleared' : 'Active EMI'}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-600 font-semibold">
+                            <span className="inline-flex items-center gap-1">
+                              <CalendarDays className="w-3 h-3 text-slate-400" />
+                              Taken: <strong className="text-slate-800">{formatShortDate(takenDate)}</strong>
+                            </span>
+                            <span>
+                              EMI Starts: <strong className="text-teal-700">{formatYYYYMM(startMonth)}</strong>
+                            </span>
+                            <span>
+                              Plan: <strong>{snap.repaymentMonths} Mo</strong> ({snap.installmentsPaid}/{snap.repaymentMonths})
+                            </span>
+                          </div>
+
+                          <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-[10px]">
+                            <span className="text-slate-500 font-medium">
+                              Given: <strong className="text-emerald-700">₹{snap.paidAmount.toLocaleString()}</strong> • Remaining: <strong className="text-rose-600">₹{snap.remainingAmount.toLocaleString()}</strong>
+                            </span>
+                            <span className="font-extrabold text-slate-800">
+                              {isPending
+                                ? 'Not Approved (₹0)'
+                                : cutNow > 0
+                                ? `Cut: ₹${cutNow.toLocaleString()}`
+                                : startsLater
+                                ? `Starts ${formatYYYYMM(startMonth)} (₹0 cut now)`
+                                : 'Cut: ₹0'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+
             {(activeEmployee.payslips || []).length > 0 && (
               <div className="p-1 bg-slate-50/50 rounded-2xl border border-slate-100">
                 <PayrollModule
@@ -285,11 +422,13 @@ export default function AdminPayroll({
                   employeeEsiNo={activeEmployee.esiNo}
                   employeeCustomFields={activeEmployee.customPayrollFields}
                   onUpdatePayslip={handleUpdatePayslip}
+                  onDeletePayslip={onDeletePayslip ? handleDeletePayslip : undefined}
                   onUpdateBankDetails={(bankDetails) => onUpdateEmployee?.(activeEmployee.id, { bankDetails })}
                   onUpdatePayrollProfile={(updates) => onUpdateEmployee?.(activeEmployee.id, updates)}
                   attendanceRecords={activeEmployee.attendanceRecords || []}
                   leaveRequests={activeEmployee.leaveRequests || []}
                   missedPunchRequests={activeEmployee.missedPunchRequests || []}
+                  shifts={activeEmployee.shifts || []}
                 />
               </div>
             )}

@@ -4,6 +4,7 @@ import { Language, Payslip, Allowance, Deduction, BankDetails, AttendanceRecord,
 import { translations } from '../translations';
 import { numberToWords, formatMonth } from '../lib/utils';
 import { computeAttendanceStats } from '../lib/utils/attendance-stats';
+import { formatShortDate, formatYYYYMM } from '../lib/utils/advance-calculator';
 import SmsLogo from './SmsLogo';
 
 const STANDARD_ALLOWANCE_KEYS = ['hra', 'medicalAllow', 'conveyanceAllow', 'specialAllow'];
@@ -35,6 +36,7 @@ interface PayrollModuleProps {
   employeeEsiNo?: string;
   employeeCustomFields?: CustomPayrollField[];
   onUpdatePayslip?: (updatedSlip: Payslip) => void | Promise<void>;
+  onDeletePayslip?: (slip: Payslip) => void | Promise<void>;
   onUpdateBankDetails?: (details: BankDetails) => void | Promise<void>;
   onUpdatePayrollProfile?: (updates: {
     bankDetails: BankDetails;
@@ -46,6 +48,7 @@ interface PayrollModuleProps {
   attendanceRecords?: AttendanceRecord[];
   leaveRequests?: LeaveRequest[];
   missedPunchRequests?: import('../types').MissedPunchRequest[];
+  shifts?: import('../types').DutyRosterShift[];
 }
 
 export default function PayrollModule({
@@ -63,11 +66,13 @@ export default function PayrollModule({
   employeeEsiNo = '',
   employeeCustomFields = [],
   onUpdatePayslip,
+  onDeletePayslip,
   onUpdateBankDetails,
   onUpdatePayrollProfile,
   attendanceRecords = [],
   leaveRequests = [],
-  missedPunchRequests = []
+  missedPunchRequests = [],
+  shifts = []
 }: PayrollModuleProps) {
   const t = translations[language];
 
@@ -92,12 +97,13 @@ export default function PayrollModule({
   // Editing state
   const [isEditing, setIsEditing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isDeletingSlip, setIsDeletingSlip] = useState(false);
   const [draftBasicPay, setDraftBasicPay] = useState<number>(0);
   const [draftAllowances, setDraftAllowances] = useState<Allowance[]>([]);
   const [draftDeductions, setDraftDeductions] = useState<Deduction[]>([]);
   const [draftAdvanceTaken, setDraftAdvanceTaken] = useState<boolean>(false);
   const [draftAdvanceAmount, setDraftAdvanceAmount] = useState<number>(0);
-  
+
   const [draftWorkingDays, setDraftWorkingDays] = useState<number>(0);
   const [draftDaysPresent, setDraftDaysPresent] = useState<number>(0);
   const [draftLeavesTaken, setDraftLeavesTaken] = useState<number>(0);
@@ -140,7 +146,7 @@ export default function PayrollModule({
   const displayCustomFields = Array.from(mergedCustomFieldsMap.values());
 
   // --- Computed Stats vs Manual Overrides ---
-  const stats = computeAttendanceStats(activeSlip.month, attendanceRecords, leaveRequests, employeeJoiningDate, missedPunchRequests);
+  const stats = computeAttendanceStats(activeSlip.month, attendanceRecords, leaveRequests, employeeJoiningDate, missedPunchRequests, shifts);
   const useManualStats = Boolean(activeSlip.isManuallyEdited);
 
   let displayWorkingDays = useManualStats
@@ -175,8 +181,8 @@ export default function PayrollModule({
   const dailyPay = displayWorkingDays > 0 ? (basicPayValue / displayWorkingDays) : 0;
   const liveLopDeduction = displayLopDays > 0 ? Math.round(displayLopDays * 1 * dailyPay) : 0;
   const liveAbsentDeduction = displayAbsentDays > 0 ? Math.round(displayAbsentDays * 2 * dailyPay) : 0;
-  const liveMissedPunchDeduction = (stats.missedPunchPenaltyHalfDays || 0) > 0 
-    ? Math.round(stats.missedPunchPenaltyHalfDays * 0.5 * dailyPay) 
+  const liveMissedPunchDeduction = (stats.missedPunchPenaltyHalfDays || 0) > 0
+    ? Math.round(stats.missedPunchPenaltyHalfDays * 0.5 * dailyPay)
     : 0;
 
   // Build active deductions list: ensure LOP (1x), Absent (2x), and Missed Punch penalties are applied unless manually edited
@@ -193,7 +199,7 @@ export default function PayrollModule({
       deductionsList.push({ nameKey: 'missedPunchPenalty', amount: liveMissedPunchDeduction });
     }
   }
-  
+
   const advanceTaken = isEditing ? draftAdvanceTaken : activeSlip.advanceMoneyTaken;
   const advanceAmount = isEditing ? (draftAdvanceTaken ? draftAdvanceAmount : 0) : (activeSlip.advanceMoneyTaken ? activeSlip.advanceMoneyAmount || 0 : 0);
 
@@ -367,7 +373,7 @@ export default function PayrollModule({
 
   return (
     <div id="payroll-module-container" className="space-y-6">
-      
+
       {/* Top Controller: Selector and Print/Edit Buttons */}
       <div id="payroll-top-panel" className="bg-white rounded-[32px] p-6 border border-slate-100 shadow-sm flex flex-col md:flex-row items-center justify-between gap-4 no-print">
         <div className="flex items-center gap-3 w-full md:w-auto">
@@ -377,8 +383,8 @@ export default function PayrollModule({
               {t.payrollTitle}
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              {onUpdatePayslip 
-                ? (language === 'te' ? 'జీతాల వివరాలు సవరించండి మరియు పర్యవేక్షించండి' : 'Edit and inspect employee monthly payroll documents') 
+              {onUpdatePayslip
+                ? (language === 'te' ? 'జీతాల వివరాలు సవరించండి మరియు పర్యవేక్షించండి' : 'Edit and inspect employee monthly payroll documents')
                 : t.payrollSelect}
             </p>
           </div>
@@ -407,7 +413,7 @@ export default function PayrollModule({
             </select>
           </div>
 
-          {/* Admin Edit Trigger */}
+          {/* Admin Edit & Delete Triggers */}
           {onUpdatePayslip && !isEditing && (
             <button
               id="edit-payslip-btn"
@@ -416,6 +422,31 @@ export default function PayrollModule({
             >
               <Edit2 className="w-3.5 h-3.5" />
               <span>{language === 'te' ? 'సవరించు' : 'Edit Payslip'}</span>
+            </button>
+          )}
+          {onDeletePayslip && !isEditing && activeSlip && (
+            <button
+              id="delete-payslip-btn"
+              disabled={isDeletingSlip}
+              onClick={async () => {
+                const confirmMsg = activeSlip.advanceMoneyTaken
+                  ? `Delete payslip for ${formatMonth(activeSlip.month, language)}?\n\nAny Advance EMI (₹${(activeSlip.advanceMoneyAmount || 0).toLocaleString('en-IN')}) deducted on this slip will be rolled back to the employee's Advance balance.`
+                  : `Delete payslip for ${formatMonth(activeSlip.month, language)}? This cannot be undone.`;
+                if (!window.confirm(confirmMsg)) return;
+                try {
+                  setIsDeletingSlip(true);
+                  await onDeletePayslip(activeSlip);
+                } catch (err: any) {
+                  alert(err?.message || 'Failed to delete payslip.');
+                } finally {
+                  setIsDeletingSlip(false);
+                }
+              }}
+              className="flex items-center gap-1.5 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-40"
+              title="Delete generated payslip"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{isDeletingSlip ? 'Deleting...' : (language === 'te' ? 'తొలగించు' : 'Delete Payslip')}</span>
             </button>
           )}
 
@@ -433,13 +464,13 @@ export default function PayrollModule({
           @page { margin: 0; }
         }
       `}</style>
-      
-      <div 
-        id="printable-payslip" 
+
+      <div
+        id="printable-payslip"
         className="bg-white p-5 sm:p-8 md:p-12 shadow-sm border border-slate-200 relative overflow-hidden transition-all duration-300 print:border-0 print:shadow-none print:p-12"
       >
         {/* Background Watermark zoomed in to completely hide the letterhead's top and bottom logos */}
-        <div 
+        <div
           className="absolute inset-0 pointer-events-none z-0"
           style={{
             backgroundImage: 'url(/watermark.jpeg)',
@@ -453,7 +484,7 @@ export default function PayrollModule({
 
         {/* Light overlay just in case the background image is too dark, ensuring text remains readable */}
         <div className="absolute inset-0 bg-white/50 pointer-events-none print:bg-white/50 z-0"></div>
-        
+
         {!isEditing ? (
           <div className="font-sans text-sm text-black relative z-10">
             {/* 1. Header */}
@@ -479,43 +510,51 @@ export default function PayrollModule({
               Pay slip for the month of {new Date(activeSlip.month + '-01').toLocaleString('en-US', { month: 'long', year: 'numeric' })}
             </div>
 
-            {/* 3. Employee Info Grid */}
-            <div className="grid grid-cols-2 border border-black mb-6">
-              <div className="border-r border-black flex flex-col">
-                <div className="flex border-b border-black last:border-b-0"><div className="w-1/2 p-2 border-r border-black font-semibold">Employee Code</div><div className="w-1/2 p-2">: {employeeId}</div></div>
-                <div className="flex border-b border-black last:border-b-0"><div className="w-1/2 p-2 border-r border-black font-semibold">Base Location</div><div className="w-1/2 p-2">: Visakhapatnam</div></div>
-                <div className="flex border-b border-black last:border-b-0"><div className="w-1/2 p-2 border-r border-black font-semibold">Date of Joining</div><div className="w-1/2 p-2">: {employeeJoiningDate ? new Date(employeeJoiningDate).toLocaleDateString('en-GB') : 'N/A'}</div></div>
+            {/* 3. Employee Info Grid (Balanced 4x4 rows with no gap) */}
+            <div className="border border-black mb-6 text-xs sm:text-sm">
+              <div className="grid grid-cols-2 border-b border-black">
+                <div className="flex border-r border-black">
+                  <div className="w-2/5 p-2 border-r border-black font-semibold">Employee Code</div>
+                  <div className="w-3/5 p-2 font-medium">: {employeeId}</div>
+                </div>
+                <div className="flex">
+                  <div className="w-1/3 p-2 border-r border-black font-bold">Company:</div>
+                  <div className="w-2/3 p-2 font-bold">SMS DIAGNOSTICS</div>
+                </div>
               </div>
-              <div className="flex flex-col">
-                <div className="flex border-b border-black last:border-b-0"><div className="w-1/3 p-2 border-r border-black font-bold">Company:</div><div className="w-2/3 p-2 font-bold">SMS DIAGNOSTICS</div></div>
-                <div className="flex border-b border-black last:border-b-0"><div className="w-1/3 p-2 border-r border-black font-bold">Email:</div><div className="w-2/3 p-2 font-medium">{employeeEmail || 'N/A'}</div></div>
-                <div className="flex border-b border-black last:border-b-0"><div className="w-1/3 p-2 border-r border-black font-bold">Employee Name:</div><div className="w-2/3 p-2 font-bold">{employeeName}</div></div>
-                <div className="flex border-b border-black last:border-b-0"><div className="w-1/3 p-2 border-r border-black font-bold">Designation:</div><div className="w-2/3 p-2">{employeeDesignation}</div></div>
-                <div className="flex border-b border-black last:border-b-0"><div className="w-1/3 p-2 border-r border-black font-bold">Payslip #:</div><div className="w-2/3 p-2 font-mono text-xs">{activeSlip.id}</div></div>
+              <div className="grid grid-cols-2 border-b border-black">
+                <div className="flex border-r border-black">
+                  <div className="w-2/5 p-2 border-r border-black font-semibold">Employee Name</div>
+                  <div className="w-3/5 p-2 font-bold">: {employeeName}</div>
+                </div>
+                <div className="flex">
+                  <div className="w-1/3 p-2 border-r border-black font-bold">Base Location:</div>
+                  <div className="w-2/3 p-2">Visakhapatnam</div>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 border-b border-black">
+                <div className="flex border-r border-black">
+                  <div className="w-2/5 p-2 border-r border-black font-semibold">Designation</div>
+                  <div className="w-3/5 p-2">: {employeeDesignation}</div>
+                </div>
+                <div className="flex">
+                  <div className="w-1/3 p-2 border-r border-black font-bold">Email:</div>
+                  <div className="w-2/3 p-2 font-medium break-all">{employeeEmail || 'N/A'}</div>
+                </div>
+              </div>
+              <div className="grid grid-cols-2">
+                <div className="flex border-r border-black">
+                  <div className="w-2/5 p-2 border-r border-black font-semibold">Date of Joining</div>
+                  <div className="w-3/5 p-2">: {employeeJoiningDate ? new Date(employeeJoiningDate).toLocaleDateString('en-GB') : 'N/A'}</div>
+                </div>
+                <div className="flex">
+                  <div className="w-1/3 p-2 border-r border-black font-bold">Payslip #:</div>
+                  <div className="w-2/3 p-2 font-mono text-xs break-all">{activeSlip.id}</div>
+                </div>
               </div>
             </div>
 
-            {/* 4. Attendance Summary */}
-            <div className="grid grid-cols-10 border border-black text-center text-[10px] sm:text-xs">
-              <div className="p-2 border-r border-black font-bold bg-gray-100">{t.workingDays || 'Working Days'}</div>
-              <div className="p-2 border-r border-black">{displayWorkingDays ?? '-'}</div>
-              <div className="p-2 border-r border-black font-bold bg-gray-100">{t.daysPresent || 'Days Present'}</div>
-              <div className="p-2 border-r border-black">{displayDaysPresent}</div>
-              <div className="p-2 border-r border-black font-bold bg-gray-100">{language === 'te' ? 'పెయిడ్ సెలవులు' : 'Paid Leaves'}</div>
-              <div className="p-2 border-r border-black">{displayPaidLeaves}</div>
-              <div className="p-2 border-r border-black font-bold bg-gray-100">{language === 'te' ? 'లాస్ ఆఫ్ పే (LOP)' : 'LOP'}</div>
-              <div className="p-2 border-r border-black">{displayLopDays}</div>
-              <div className="p-2 border-r border-black font-bold bg-gray-100 text-rose-600">{language === 'te' ? 'రాని రోజులు (Absent)' : 'Absent'}</div>
-              <div className="p-2 text-rose-600 font-bold">{displayAbsentDays}</div>
-            </div>
-            {!hasAttendanceData && (
-              <div className="border border-t-0 border-black px-3 py-1 mb-6 bg-amber-50 text-amber-700 text-[9px] italic text-center">
-                * No attendance data recorded for this month — please enter attendance in the Team Attendance module for accurate figures.
-              </div>
-            )}
-            {hasAttendanceData && <div className="mb-6" />}
-
-            {/* 5. Bank & Statutory Details + Custom Fields */}
+            {/* 4. Bank & Statutory Details + Custom Fields */}
             <div className="border border-black mb-6 text-xs">
               <div className="grid grid-cols-6 border-b border-black text-center">
                 <div className="p-2 border-r border-black font-bold bg-gray-100">{t.bankName || 'Bank Name'}</div>
@@ -548,6 +587,26 @@ export default function PayrollModule({
               )}
             </div>
 
+            {/* 5. Attendance Summary */}
+            <div className="grid grid-cols-10 border border-black text-center text-[10px] sm:text-xs">
+              <div className="p-2 border-r border-black font-bold bg-gray-100">{t.workingDays || 'Working Days'}</div>
+              <div className="p-2 border-r border-black">{displayWorkingDays ?? '-'}</div>
+              <div className="p-2 border-r border-black font-bold bg-gray-100">{t.daysPresent || 'Days Present'}</div>
+              <div className="p-2 border-r border-black">{displayDaysPresent}</div>
+              <div className="p-2 border-r border-black font-bold bg-gray-100">{language === 'te' ? 'పెయిడ్ సెలవులు' : 'Paid Leaves'}</div>
+              <div className="p-2 border-r border-black">{displayPaidLeaves}</div>
+              <div className="p-2 border-r border-black font-bold bg-gray-100">{language === 'te' ? 'లాస్ ఆఫ్ పే (LOP)' : 'LOP'}</div>
+              <div className="p-2 border-r border-black">{displayLopDays}</div>
+              <div className="p-2 border-r border-black font-bold bg-gray-100 text-rose-600">{language === 'te' ? 'రాని రోజులు (Absent)' : 'Absent'}</div>
+              <div className="p-2 text-rose-600 font-bold">{displayAbsentDays}</div>
+            </div>
+            {!hasAttendanceData && (
+              <div className="border border-t-0 border-black px-3 py-1 mb-6 bg-amber-50 text-amber-700 text-[9px] italic text-center">
+                * No attendance data recorded for this month — please enter attendance in the Team Attendance module for accurate figures.
+              </div>
+            )}
+            {hasAttendanceData && <div className="mb-6" />}
+
             {/* 6. Earnings and Deductions Table */}
             <div className="border border-black mb-6">
               <div className="grid grid-cols-2 bg-gray-100 font-bold border-b border-black">
@@ -558,10 +617,10 @@ export default function PayrollModule({
                 <div className="p-2 border-r border-black">Particulars</div><div className="p-2 border-r border-black text-right">Rate / Month (Rs.)</div>
                 <div className="p-2 border-r border-black">Particulars</div><div className="p-2 text-right">Amount (Rs.)</div>
               </div>
-              
+
               {/* Table Body (Flex columns to allow different row counts) */}
               <div className="grid grid-cols-2">
-                
+
                 {/* Earnings Column */}
                 <div className="border-r border-black flex flex-col">
                   <div className="flex justify-between p-2"><span>Basic Salary</span><span>{activeSlip.basicPay.toLocaleString('en-IN')}</span></div>
@@ -573,10 +632,10 @@ export default function PayrollModule({
                   ))}
                   {/* Fill empty space if earnings are fewer than deductions */}
                   {Array.from({ length: Math.max(0, deductionsList.length + (activeSlip.advanceMoneyTaken && !hasAdvanceInDeductions ? 1 : 0) - allowancesList.length) }).map((_, i) => (
-                     <div key={`empty-e-${i}`} className="flex justify-between p-2 text-transparent"><span>-</span><span>-</span></div>
+                    <div key={`empty-e-${i}`} className="flex justify-between p-2 text-transparent"><span>-</span><span>-</span></div>
                   ))}
                 </div>
-                
+
                 {/* Deductions Column */}
                 <div className="flex flex-col">
                   {deductionsList.map((d, i) => (
@@ -584,23 +643,23 @@ export default function PayrollModule({
                       <span>
                         {d.nameKey === 'advanceInstallment' || d.nameKey === 'advanceInstallment_salary'
                           ? (() => {
-                              const det = activeSlip.statutorySnapshot?.advanceDetails?.find(a => a.advanceType !== 'medical' && a.monthlyCut === d.amount);
-                              const baseLabel = language === 'te' ? 'జీతం అడ్వాన్స్ వాయిదా' : 'Salary Advance EMI';
-                              return det ? `${baseLabel} (${det.installmentNumber}/${det.repaymentMonths})` : baseLabel;
-                            })()
+                            const det = activeSlip.statutorySnapshot?.advanceDetails?.find(a => a.advanceType !== 'medical' && a.monthlyCut === d.amount);
+                            const baseLabel = language === 'te' ? 'జీతం అడ్వాన్స్ వాయిదా' : 'Salary Advance EMI';
+                            return det ? `${baseLabel} (${det.installmentNumber}/${det.repaymentMonths})` : baseLabel;
+                          })()
                           : d.nameKey === 'advanceInstallment_medical'
-                          ? (() => {
+                            ? (() => {
                               const det = activeSlip.statutorySnapshot?.advanceDetails?.find(a => a.advanceType === 'medical' && a.monthlyCut === d.amount);
                               const baseLabel = language === 'te' ? 'మెడికల్ ఎమర్జెన్సీ వాయిదా' : 'Medical Advance EMI';
                               return det ? `${baseLabel} (${det.installmentNumber}/${det.repaymentMonths})` : baseLabel;
                             })()
-                          : d.nameKey === 'lossOfPay'
-                          ? (language === 'te' ? 'లాస్ ఆఫ్ పే (LOP)' : 'Loss of Pay (LOP)')
-                          : d.nameKey === 'absentPenalty'
-                          ? (language === 'te' ? 'హాజరుకాని కటింగ్ (Absent)' : 'Absent')
-                          : d.nameKey === 'missedPunchPenalty'
-                          ? (language === 'te' ? 'మిస్డ్ పంచ్ జరిమానా' : 'Missed Punch Penalty')
-                          : (t[d.nameKey] || d.nameKey)
+                            : d.nameKey === 'lossOfPay'
+                              ? (language === 'te' ? 'లాస్ ఆఫ్ పే (LOP)' : 'Loss of Pay (LOP)')
+                              : d.nameKey === 'absentPenalty'
+                                ? (language === 'te' ? 'హాజరుకాని కటింగ్ (Absent)' : 'Absent')
+                                : d.nameKey === 'missedPunchPenalty'
+                                  ? (language === 'te' ? 'మిస్డ్ పంచ్ జరిమానా' : 'Missed Punch Penalty')
+                                  : (t[d.nameKey] || d.nameKey)
                         }
                       </span>
                       <span>{d.amount.toLocaleString('en-IN')}</span>
@@ -614,18 +673,18 @@ export default function PayrollModule({
                   )}
                   {/* Fill empty space if deductions are fewer than earnings */}
                   {Array.from({ length: Math.max(0, allowancesList.length - deductionsList.length - (activeSlip.advanceMoneyTaken && !hasAdvanceInDeductions ? 1 : 0)) }).map((_, i) => (
-                     <div key={`empty-d-${i}`} className="flex justify-between p-2 text-transparent"><span>-</span><span>-</span></div>
+                    <div key={`empty-d-${i}`} className="flex justify-between p-2 text-transparent"><span>-</span><span>-</span></div>
                   ))}
                 </div>
 
               </div>
-              
+
               {/* Totals Row */}
               <div className="grid grid-cols-2 border-t border-black font-bold">
                 <div className="flex justify-between p-2 border-r border-black"><span>Total Earnings</span><span>{totalEarnings.toLocaleString('en-IN')}</span></div>
                 <div className="flex justify-between p-2"><span>Total Deductions</span><span>{totalDeductions.toLocaleString('en-IN')}</span></div>
               </div>
-              
+
               {/* Net Salary Row */}
               <div className="border-t border-black font-bold flex justify-between p-3 bg-gray-200 text-base">
                 <span>Net Salary:</span><span>Rs. {netPay.toLocaleString('en-IN')}</span>
@@ -647,9 +706,16 @@ export default function PayrollModule({
                       <div key={adv.advanceId || idx} className="p-2.5 grid grid-cols-2 sm:grid-cols-5 gap-2">
                         <div>
                           <span className="text-[10px] text-gray-500 block uppercase">Type & Taken</span>
-                          <span className="font-bold">
+                          <span className="font-bold block">
                             {adv.advanceType === 'medical' ? 'Medical' : 'Salary'}: Rs. {adv.totalAmount.toLocaleString('en-IN')}
                           </span>
+                          {(adv.takenDate || adv.emiStartMonth) && (
+                            <span className="text-[9px] text-gray-500 block">
+                              {adv.takenDate ? `Taken: ${formatShortDate(adv.takenDate)}` : ''}
+                              {adv.takenDate && adv.emiStartMonth ? ' • ' : ''}
+                              {adv.emiStartMonth ? `Start: ${formatYYYYMM(adv.emiStartMonth)}` : ''}
+                            </span>
+                          )}
                         </div>
                         <div>
                           <span className="text-[10px] text-gray-500 block uppercase">EMI Plan</span>
@@ -704,7 +770,7 @@ export default function PayrollModule({
             {/* 8. Footer */}
             <div className="flex justify-between items-end mt-12">
               <div className="text-xs italic text-gray-500">
-                This is a computer-generated payslip and does not require a signature.<br/>
+                This is a computer-generated payslip and does not require a signature.<br />
                 Generated on: {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }).replace(/ /g, ' ')}
               </div>
             </div>
@@ -735,15 +801,15 @@ export default function PayrollModule({
                 </div>
                 <div className="flex justify-between items-center text-sm border-b pb-2">
                   <span>{t.workingDays || 'Working Days'}</span>
-                  <input type="number" value={draftWorkingDays} onChange={(e) => setDraftWorkingDays(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                  <input type="number" value={draftWorkingDays} onChange={(e) => setDraftWorkingDays(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs" />
                 </div>
                 <div className="flex justify-between items-center text-sm border-b pb-2">
                   <span>{t.daysPresent || 'Days Present'}</span>
-                  <input type="number" step="0.5" value={draftDaysPresent} onChange={(e) => setDraftDaysPresent(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                  <input type="number" step="0.5" value={draftDaysPresent} onChange={(e) => setDraftDaysPresent(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs" />
                 </div>
                 <div className="flex justify-between items-center text-sm border-b pb-2">
                   <span>{t.leavesTaken || 'Leaves Taken'}</span>
-                  <input type="number" step="0.5" value={draftLeavesTaken} onChange={(e) => setDraftLeavesTaken(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                  <input type="number" step="0.5" value={draftLeavesTaken} onChange={(e) => setDraftLeavesTaken(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs" />
                 </div>
               </div>
 
@@ -754,27 +820,27 @@ export default function PayrollModule({
                   </h3>
                   <div className="flex justify-between items-center text-sm border-b pb-2">
                     <span>{t.bankName || 'Bank Name'}</span>
-                    <input type="text" value={draftBankName} onChange={(e) => setDraftBankName(e.target.value)} placeholder="e.g. HDFC Bank" className="w-44 text-right border rounded px-2 py-1 text-xs"/>
+                    <input type="text" value={draftBankName} onChange={(e) => setDraftBankName(e.target.value)} placeholder="e.g. HDFC Bank" className="w-44 text-right border rounded px-2 py-1 text-xs" />
                   </div>
                   <div className="flex justify-between items-center text-sm border-b pb-2">
                     <span>{t.bankAccountNo || 'Account No'}</span>
-                    <input type="text" value={draftBankAccountNo} onChange={(e) => setDraftBankAccountNo(e.target.value)} placeholder="Account number" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                    <input type="text" value={draftBankAccountNo} onChange={(e) => setDraftBankAccountNo(e.target.value)} placeholder="Account number" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs" />
                   </div>
                   <div className="flex justify-between items-center text-sm border-b pb-2">
                     <span>{t.bankIfsc || 'IFSC'}</span>
-                    <input type="text" value={draftBankIfsc} onChange={(e) => setDraftBankIfsc(e.target.value.toUpperCase())} placeholder="e.g. HDFC0001234" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs uppercase"/>
+                    <input type="text" value={draftBankIfsc} onChange={(e) => setDraftBankIfsc(e.target.value.toUpperCase())} placeholder="e.g. HDFC0001234" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs uppercase" />
                   </div>
                   <div className="flex justify-between items-center text-sm border-b pb-2">
                     <span>{t.esiNo || 'ESI No'}</span>
-                    <input type="text" value={draftEsiNo} onChange={(e) => setDraftEsiNo(e.target.value)} placeholder="e.g. 1234567890" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                    <input type="text" value={draftEsiNo} onChange={(e) => setDraftEsiNo(e.target.value)} placeholder="e.g. 1234567890" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs" />
                   </div>
                   <div className="flex justify-between items-center text-sm border-b pb-2">
                     <span>{t.pfUan || 'PF UAN'}</span>
-                    <input type="text" value={draftPfUan} onChange={(e) => setDraftPfUan(e.target.value)} placeholder="e.g. 100123456789" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                    <input type="text" value={draftPfUan} onChange={(e) => setDraftPfUan(e.target.value)} placeholder="e.g. 100123456789" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs" />
                   </div>
                   <div className="flex justify-between items-center text-sm border-b pb-2">
                     <span>{t.panNo || 'PAN No'}</span>
-                    <input type="text" maxLength={20} value={draftPanNo} onChange={(e) => setDraftPanNo(e.target.value.toUpperCase())} placeholder="e.g. ABCDE1234F" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs uppercase"/>
+                    <input type="text" maxLength={20} value={draftPanNo} onChange={(e) => setDraftPanNo(e.target.value.toUpperCase())} placeholder="e.g. ABCDE1234F" className="w-44 text-right border rounded px-2 py-1 font-mono text-xs uppercase" />
                   </div>
 
                   {/* Dynamic Admin Custom Fields */}
@@ -829,7 +895,7 @@ export default function PayrollModule({
                 <h3 className="text-sm font-bold text-teal-700 border-l-3 border-teal-500 pl-2.5 uppercase">Earnings</h3>
                 <div className="flex justify-between items-center text-sm border-b pb-2">
                   <span>Basic</span>
-                  <input type="number" value={draftBasicPay} onChange={(e) => setDraftBasicPay(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
+                  <input type="number" value={draftBasicPay} onChange={(e) => setDraftBasicPay(Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs" />
                 </div>
                 {allowancesList.map((item, index) => {
                   const isStandard = STANDARD_ALLOWANCE_KEYS.includes(item.nameKey);
@@ -858,8 +924,8 @@ export default function PayrollModule({
                           className="flex-1 min-w-[100px] border rounded px-2 py-1 text-xs"
                         />
                       )}
-                      <input type="number" value={item.amount} onChange={(e) => handleUpdateAllowance(index, 'amount', Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
-                      <button type="button" onClick={() => handleRemoveAllowance(index)} className="cursor-pointer"><Trash2 className="w-4 h-4 text-rose-500"/></button>
+                      <input type="number" value={item.amount} onChange={(e) => handleUpdateAllowance(index, 'amount', Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs" />
+                      <button type="button" onClick={() => handleRemoveAllowance(index)} className="cursor-pointer"><Trash2 className="w-4 h-4 text-rose-500" /></button>
                     </div>
                   );
                 })}
@@ -903,8 +969,8 @@ export default function PayrollModule({
                           className="flex-1 min-w-[100px] border rounded px-2 py-1 text-xs"
                         />
                       )}
-                      <input type="number" value={item.amount} onChange={(e) => handleUpdateDeduction(index, 'amount', Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs"/>
-                      <button type="button" onClick={() => handleRemoveDeduction(index)} className="cursor-pointer"><Trash2 className="w-4 h-4 text-rose-500"/></button>
+                      <input type="number" value={item.amount} onChange={(e) => handleUpdateDeduction(index, 'amount', Number(e.target.value))} className="w-24 text-right border rounded px-2 py-1 font-mono text-xs" />
+                      <button type="button" onClick={() => handleRemoveDeduction(index)} className="cursor-pointer"><Trash2 className="w-4 h-4 text-rose-500" /></button>
                     </div>
                   );
                 })}

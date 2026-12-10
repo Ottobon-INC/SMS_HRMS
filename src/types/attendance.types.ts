@@ -17,9 +17,12 @@ export interface CheckInLog {
   punchType?: PunchType; // 'in_office' | 'out_of_office'
   punchNote?: string;
   sessionNumber?: number;
+  isAdminOverride?: boolean;
+  updatedBy?: string;
 }
 
 export interface AttendanceRecord {
+  id?: string;
   date: string; // YYYY-MM-DD
   status: AttendanceStatus;
   note?: string;
@@ -27,6 +30,9 @@ export interface AttendanceRecord {
   punchNote?: string;
   checkInTime?: string;
   checkOutTime?: string | null;
+  sessionNumber?: number;
+  isAdminOverride?: boolean;
+  updatedBy?: string;
 }
 
 // Missed Punch Correction Requests

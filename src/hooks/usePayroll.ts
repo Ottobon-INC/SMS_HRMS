@@ -1,4 +1,4 @@
-import { Employee, Payslip, AdvanceRequest, StatutorySnapshot, AdvanceSlipDetail, MissedPunchRequest } from '../types';
+import { Employee, Payslip, AdvanceRequest, StatutorySnapshot, AdvanceSlipDetail, MissedPunchRequest, DutyRosterShift } from '../types';
 import * as payrollService from '../lib/services/payroll-service';
 import { decrementInstallment } from '../lib/services/advance-service';
 import { fetchPayrollConfig } from '../lib/services/payroll-config-service';
@@ -25,6 +25,15 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
     await loadData();
   };
 
+  const deletePayslip = async (empId: string, month: string, payslipId?: string) => {
+    if (isLocalMode) {
+      alert("Payslip deletion requires an online database connection.");
+      return;
+    }
+    await payrollService.deletePayslipFromSupabase({ empId, month, payslipId });
+    await loadData();
+  };
+
   /**
    * Generates a single payslip for a specific employee and month.
    * Uses installment-based advance deduction.
@@ -41,7 +50,8 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
     joiningDate?: string,
     missedPunchRequests?: MissedPunchRequest[],
     statutorySnapshot?: StatutorySnapshot,
-    existingPayslip?: Payslip
+    existingPayslip?: Payslip,
+    shifts?: DutyRosterShift[]
   ) => {
     if (isLocalMode) {
       alert("Payslip updates require an online database connection.");
@@ -76,7 +86,7 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
       ...resolvedAdv.deductionItems
     ];
 
-    const stats = computeAttendanceStats(month, attendanceRecords, leaveRequests, joiningDate, missedPunchRequests);
+    const stats = computeAttendanceStats(month, attendanceRecords, leaveRequests, joiningDate, missedPunchRequests, shifts);
     const dailyPay = stats.workingDays > 0 ? (basicPay / stats.workingDays) : 0;
 
     // Loss of Pay (LOP) deduction: 1 day salary cut per approved LOP day
@@ -143,6 +153,7 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
   return {
     runBulkPayroll,
     updatePayslip,
+    deletePayslip,
     generateSinglePayslip
   };
 }

@@ -1,20 +1,10 @@
-import { AttendanceRecord, LeaveRequest, MissedPunchRequest } from '../../types';
-import { parseLocalDate } from './date-format';
+import { AttendanceRecord, DutyRosterShift, LeaveRequest, MissedPunchRequest } from '../../types';
+import { computeWorkedHours, getIstDateStr, parseLocalDate } from './date-format';
+import { hasMispunchMarker, isHalfDayPenaltyNote, pickAuthoritativeRecord } from '../../lib/utils/attendance-mispunch';
 
 export function calculateMissedPunchPenaltyHalfDays(missedPunchCount: number): number {
   if (missedPunchCount < 3) return 0;
   return missedPunchCount - 2;
-}
-
-function isMispunchHalfDayNote(note?: string | null): boolean {
-  if (!note) return false;
-  const lower = note.toLowerCase();
-  return (
-    lower.includes('missed #') ||
-    lower.includes('missed punch') ||
-    lower.includes('half-day deduction') ||
-    lower.includes('half-day penalty')
-  );
 }
 
 export function computeAttendanceStats(
@@ -22,27 +12,26 @@ export function computeAttendanceStats(
   attendanceRecords: AttendanceRecord[],
   leaveRequests: LeaveRequest[],
   joiningDate?: string,
-  missedPunchRequests?: MissedPunchRequest[]
+  missedPunchRequests?: MissedPunchRequest[],
+  shifts?: DutyRosterShift[],
+  todayStrOverride?: string
 ) {
-  // month is YYYY-MM
   const [yearStr, monthStr] = month.split('-');
   const year = parseInt(yearStr, 10);
   const m = parseInt(monthStr, 10) - 1;
-
-  // 7-day working week, so workingDays = days in month
   const workingDays = new Date(year, m + 1, 0).getDate();
+  const todayIstStr = todayStrOverride || getIstDateStr();
 
   let daysPresent = 0;
   let rawPaidLeaveDays = 0;
   let rawLopDays = 0;
-  let specialPaidLeaves = 0; // Statutory paid leaves: Maternity (up to 90d) / Paternity (up to 15d)
+  let specialPaidLeaves = 0; // Maternity (With Pay), Paternity, Week Off, Holiday
   let absentDays = 0;
   let halfDays = 0;
   let mispunchHalfDayAlreadyAccounted = 0;
+  let mispunchSequenceInMonth = 0;
 
-  const processedDays = new Set<string>();
-
-  // Determine tenure: Does employee have >= 1 year of service in this payroll month?
+  // Tenure check: >= 1 year by end of target month grants 2 paid leaves (1 CL + 1 SL)
   let hasOneYearTenure = false;
   const join = parseLocalDate(joiningDate);
   if (join) {
@@ -51,11 +40,19 @@ export function computeAttendanceStats(
     const monthEnd = new Date(year, m + 1, 0);
     hasOneYearTenure = oneYearAfter <= monthEnd;
   }
-
-  // Monthly regular paid quota: 2 days (1 CL + 1 SL) if >= 1 year tenure, else 0 days
   const monthlyPaidQuota = hasOneYearTenure ? 2 : 0;
 
-  // Map approved leave requests by date (with malformed date & infinite loop protection)
+  // Index records for this month grouped strictly by date (max 1 day credit per calendar date)
+  const recordsByDate = new Map<string, AttendanceRecord[]>();
+  (attendanceRecords || []).forEach(r => {
+    if (r.date && r.date.startsWith(month)) {
+      const arr = recordsByDate.get(r.date) || [];
+      arr.push(r);
+      recordsByDate.set(r.date, arr);
+    }
+  });
+
+  // Index approved leaves by date (bounded iteration)
   const approvedLeaveDates = new Map<string, LeaveRequest>();
   (leaveRequests || []).forEach(req => {
     if ((req.status || '').toLowerCase() === 'approved') {
@@ -77,73 +74,166 @@ export function computeAttendanceStats(
     }
   });
 
-  // Step 1: Count attendance records within the month
-  (attendanceRecords || []).forEach(record => {
-    if (record.date && record.date.startsWith(month)) {
-      processedDays.add(record.date);
-      const st = (record.status || '').toLowerCase();
-      if (st === 'present' || st === 'mispunch') {
+  // Index Duty Roster Week Offs by date
+  const rosterOffDates = new Set<string>();
+  (shifts || []).forEach(s => {
+    if (s.shiftDate && s.shiftDate.startsWith(month)) {
+      if (s.shiftLabel === 'Off' || s.shiftLabel?.toLowerCase().includes('off')) {
+        rosterOffDates.add(s.shiftDate);
+      }
+    }
+  });
+
+  // Index missed punch requests by date
+  const missedByDate = new Map<string, MissedPunchRequest[]>();
+  (missedPunchRequests || []).forEach(req => {
+    if (req.missedDate && req.missedDate.startsWith(month)) {
+      const arr = missedByDate.get(req.missedDate) || [];
+      arr.push(req);
+      missedByDate.set(req.missedDate, arr);
+    }
+  });
+
+  const hasData =
+    recordsByDate.size > 0 ||
+    approvedLeaveDates.size > 0 ||
+    rosterOffDates.size > 0 ||
+    missedByDate.size > 0;
+
+  // Helper: classify a leave day
+  const applyLeaveFraction = (leaveType: string, fraction: number) => {
+    const t = (leaveType || '').toLowerCase();
+    if (t === 'lop' || t === 'maternity_unpaid') {
+      rawLopDays += fraction;
+    } else if (t === 'maternity' || t === 'paternity' || t === 'weekoff') {
+      specialPaidLeaves += fraction;
+    } else if ((t === 'casual' || t === 'sick' || t === 'monthly') && hasOneYearTenure) {
+      rawPaidLeaveDays += fraction;
+    } else {
+      rawLopDays += fraction;
+    }
+  };
+
+  // Evaluate every calendar day 01..workingDays once and only once
+  for (let dayNum = 1; dayNum <= workingDays; dayNum++) {
+    const dayStr = `${month}-${dayNum < 10 ? '0' + dayNum : dayNum}`;
+    const isPastDay = dayStr < todayIstStr;
+    const isEmployed = !joiningDate || dayStr >= joiningDate;
+
+    const dayRecs = recordsByDate.get(dayStr) || [];
+    const rec = pickAuthoritativeRecord(dayRecs);
+    const leave = approvedLeaveDates.get(dayStr);
+    const isRosterOff = rosterOffDates.has(dayStr);
+    const dayMissed = missedByDate.get(dayStr) || [];
+
+    const combinedNote = dayRecs.map(r => r.punchNote || '').filter(Boolean).join(' | ');
+    const recStatus = ((rec?.status || '') as string).toLowerCase();
+
+    // 1. Admin Override takes absolute precedence over automated rules
+    if (rec && rec.isAdminOverride) {
+      if (recStatus === 'present' || recStatus === 'mispunch') {
         daysPresent += 1;
-      } else if (st === 'half-day') {
+      } else if (recStatus === 'half-day') {
         daysPresent += 0.5;
         halfDays += 1;
-        const leave = approvedLeaveDates.get(record.date);
         if (leave) {
-          if (leave.type === 'lop' || leave.type === 'maternity_unpaid') {
-            rawLopDays += 0.5;
-          } else if (leave.type === 'maternity' || leave.type === 'paternity') {
-            specialPaidLeaves += 0.5;
-          } else if ((leave.type === 'casual' || leave.type === 'sick' || leave.type === 'monthly') && hasOneYearTenure) {
-            rawPaidLeaveDays += 0.5;
-          } else {
-            rawLopDays += 0.5;
-          }
+          applyLeaveFraction(leave.type, 0.5);
         } else {
           rawLopDays += 0.5;
-          if (isMispunchHalfDayNote(record.punchNote)) {
+          if (isHalfDayPenaltyNote(combinedNote)) {
             mispunchHalfDayAlreadyAccounted += 1;
           }
         }
-      } else if (st === 'leave') {
-        const leave = approvedLeaveDates.get(record.date);
+      } else if (recStatus === 'leave') {
         if (leave) {
-          if (leave.type === 'lop' || leave.type === 'maternity_unpaid') {
-            rawLopDays += 1;
-          } else if (leave.type === 'maternity' || leave.type === 'paternity' || leave.type === 'weekoff') {
-            specialPaidLeaves += 1;
-          } else if ((leave.type === 'casual' || leave.type === 'sick' || leave.type === 'monthly') && hasOneYearTenure) {
-            rawPaidLeaveDays += 1;
-          } else {
-            rawLopDays += 1;
-          }
+          applyLeaveFraction(leave.type, 1);
         } else {
           rawLopDays += 1;
         }
-      } else if (st === 'absent') {
+      } else if (recStatus === 'absent') {
         absentDays += 1;
-      } else if (st === 'weekoff') {
+      } else if (recStatus === 'weekoff' || recStatus === 'holiday') {
         specialPaidLeaves += 1;
       }
+      continue;
     }
-  });
 
-  // Step 2: Add approved leave requests not already in attendanceRecords
-  approvedLeaveDates.forEach((req, dStr) => {
-    if (!processedDays.has(dStr)) {
-      if (req.type === 'lop' || req.type === 'maternity_unpaid') {
-        rawLopDays += 1;
-      } else if (req.type === 'maternity' || req.type === 'paternity' || req.type === 'weekoff') {
+    // 2. Approved Leave Request takes precedence on non-overridden days
+    if (leave) {
+      if (leave.type === 'weekoff') {
         specialPaidLeaves += 1;
-      } else if ((req.type === 'casual' || req.type === 'sick' || req.type === 'monthly') && hasOneYearTenure) {
-        rawPaidLeaveDays += 1;
+      } else if (recStatus === 'half-day') {
+        daysPresent += 0.5;
+        halfDays += 1;
+        applyLeaveFraction(leave.type, 0.5);
       } else {
-        rawLopDays += 1;
+        applyLeaveFraction(leave.type, 1);
       }
-      processedDays.add(dStr);
+      continue;
     }
-  });
 
-  // Step 3: Enforce Paid Leave Quota
+    // 3. Duty Roster Week Off -> Paid Rest Day
+    if (isRosterOff || recStatus === 'weekoff' || recStatus === 'holiday') {
+      specialPaidLeaves += 1;
+      continue;
+    }
+
+    // 4. Explicit attendance record or missed punch request exists for this date
+    const validDayMissed = dayMissed.filter(req => {
+      const st = (req.status || '').toLowerCase();
+      const adm = (req.adminNote || '').toLowerCase();
+      return st === 'approved' || st === 'pending' || (st === 'rejected' && (adm.includes('auto-resolved') || adm.includes('auto-expired')));
+    });
+    const hasMispunchEventOnDay =
+      recStatus === 'mispunch' ||
+      validDayMissed.length > 0 ||
+      (hasMispunchMarker(combinedNote) && Boolean(rec?.checkInTime || recStatus === 'half-day' || recStatus === 'mispunch'));
+
+    if (rec || validDayMissed.length > 0) {
+      if (recStatus === 'absent') {
+        absentDays += 1;
+      } else if (recStatus === 'leave') {
+        // Attendance marked 'leave' without an approved leave request -> Unpaid Leave (LOP)
+        rawLopDays += 1;
+      } else if (hasMispunchEventOnDay) {
+        mispunchSequenceInMonth += 1;
+        const isOverGraceMispunch = mispunchSequenceInMonth >= 3;
+        const isPenaltyDay =
+          isOverGraceMispunch ||
+          recStatus === 'half-day' ||
+          isHalfDayPenaltyNote(combinedNote) ||
+          validDayMissed.some(req => (req.adminNote || '').toLowerCase().includes('half-day'));
+
+        if (isPenaltyDay) {
+          daysPresent += 0.5;
+          halfDays += 1;
+          rawLopDays += 0.5;
+          mispunchHalfDayAlreadyAccounted += 1;
+        } else {
+          // 1st or 2nd Grace mispunch -> full Present (₹0 deduction)
+          daysPresent += 1;
+        }
+      } else if (rec) {
+        const workedHrs = computeWorkedHours(rec.checkInTime, rec.checkOutTime);
+        const isFull8Hr = workedHrs !== null && workedHrs >= 7.8;
+        if (recStatus === 'half-day' && !isFull8Hr) {
+          daysPresent += 0.5;
+          halfDays += 1;
+          rawLopDays += 0.5;
+        } else {
+          daysPresent += 1;
+        }
+      }
+      continue;
+    }
+
+    // 5. Missing/Blank past working day within an active month -> Absent (matches Matrix 'A')
+    if (hasData && isPastDay && isEmployed) {
+      absentDays += 1;
+    }
+  }
+
+  // Enforce Paid Leave Quota (excess converts to LOP)
   const allowedPaid = Math.min(rawPaidLeaveDays, monthlyPaidQuota);
   const excessToLop = Math.max(0, rawPaidLeaveDays - allowedPaid);
 
@@ -152,11 +242,10 @@ export function computeAttendanceStats(
 
   if (daysPresent < 0) daysPresent = 0;
   const leavesTaken = paidLeaves + lopDays;
-  const hasData = processedDays.size > 0 || approvedLeaveDates.size > 0;
 
-  // Step 4: Calculate Missed Punch Penalty Cuts without double-billing already stamped mispunch half-days
+  // Step 4: Calculate additional Missed Punch Penalty Half-Days without double-billing stamped half-days
   const approvedMissedPunchCount = (missedPunchRequests || []).filter(
-    m => (m.status || '').toLowerCase() === 'approved' && m.missedDate && m.missedDate.startsWith(month)
+    req => (req.status || '').toLowerCase() === 'approved' && req.missedDate && req.missedDate.startsWith(month)
   ).length;
   const rawPenaltyHalfDays = calculateMissedPunchPenaltyHalfDays(approvedMissedPunchCount);
   const missedPunchPenaltyHalfDays = Math.max(0, rawPenaltyHalfDays - mispunchHalfDayAlreadyAccounted);

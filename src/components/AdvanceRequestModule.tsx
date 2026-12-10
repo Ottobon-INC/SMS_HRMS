@@ -6,7 +6,11 @@ import {
   EMPLOYEE_REPAYMENT_OPTIONS,
   calculateMonthlyEmi,
   computeBasicSalaryImpact,
-  getAdvanceBalanceSnapshot
+  formatEmiScheduleRange,
+  formatShortDate,
+  getAdvanceBalanceSnapshot,
+  getEffectiveEmiStartMonth,
+  getEffectiveTakenDate
 } from '../lib/utils/advance-calculator';
 
 interface AdvanceRequestModuleProps {
@@ -364,7 +368,7 @@ export default function AdvanceRequestModule({
                             <p className="text-[10px] text-slate-500 italic">Note: {req.adminNote}</p>
                           )}
                           <p className="text-[10px] text-slate-400 font-mono">
-                            {new Date(req.submittedAt).toLocaleDateString()}
+                            Taken: {formatShortDate(getEffectiveTakenDate(req))} • EMI: {formatEmiScheduleRange(getEffectiveEmiStartMonth(req), snap.repaymentMonths)}
                           </p>
                         </div>
                         <div className="shrink-0">{getStatusBadge(req)}</div>

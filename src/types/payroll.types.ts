@@ -21,6 +21,8 @@ export interface AdvanceSlipDetail {
   remainingBalanceAfterThisMonth: number;
   basicPayBeforeCut?: number;
   basicPayAfterCut?: number;
+  takenDate?: string;
+  emiStartMonth?: string;
 }
 
 export interface StatutorySnapshot {

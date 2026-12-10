@@ -17,6 +17,66 @@ export function calculateMonthlyEmi(amount: number, repaymentMonths: number): nu
   return Math.ceil(cleanAmount / cleanMonths);
 }
 
+/**
+ * Adds delta calendar months to a YYYY-MM (or YYYY-MM-DD) string cleanly (handles Dec -> Jan year rollover).
+ */
+export function addMonthsToYYYYMM(dateOrMonthStr: string, delta: number): string {
+  const clean = (dateOrMonthStr || '').slice(0, 7);
+  const [y, m] = clean.split('-').map(Number);
+  if (!y || !m) return clean;
+  const dt = new Date(y, m - 1 + delta, 1);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function getDefaultEmiStartMonth(takenDateStr?: string, nextMonth = true): string {
+  const base =
+    takenDateStr && /^\d{4}-\d{2}/.test(takenDateStr)
+      ? takenDateStr.slice(0, 7)
+      : new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }).slice(0, 7);
+  return nextMonth ? addMonthsToYYYYMM(base, 1) : base;
+}
+
+export function formatYYYYMM(monthStr?: string): string {
+  if (!monthStr || !/^\d{4}-\d{2}$/.test(monthStr)) return monthStr || '-';
+  const [y, m] = monthStr.split('-').map(Number);
+  const names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${names[(m - 1) % 12] || m} ${y}`;
+}
+
+export function formatShortDate(dateStr?: string): string {
+  if (!dateStr) return '-';
+  const clean = dateStr.includes('T')
+    ? new Date(dateStr).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+    : dateStr.slice(0, 10);
+  const [y, m, d] = clean.split('-').map(Number);
+  if (!y || !m || !d) return dateStr;
+  const names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${String(d).padStart(2, '0')} ${names[m - 1]} ${y}`;
+}
+
+export function formatEmiScheduleRange(startMonth?: string, months = 1): string {
+  if (!startMonth || !/^\d{4}-\d{2}$/.test(startMonth)) return '-';
+  if (months <= 1) return formatYYYYMM(startMonth);
+  const endMonth = addMonthsToYYYYMM(startMonth, months - 1);
+  return `${formatYYYYMM(startMonth)} → ${formatYYYYMM(endMonth)}`;
+}
+
+export function getEffectiveTakenDate(adv: AdvanceRequest): string {
+  if (adv.takenDate) return adv.takenDate.slice(0, 10);
+  const raw = adv.approvedAt || adv.submittedAt;
+  if (!raw) return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  return raw.includes('T')
+    ? new Date(raw).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+    : raw.slice(0, 10);
+}
+
+export function getEffectiveEmiStartMonth(adv: AdvanceRequest): string {
+  if (adv.emiStartMonth && /^\d{4}-\d{2}$/.test(adv.emiStartMonth)) {
+    return adv.emiStartMonth;
+  }
+  return getEffectiveTakenDate(adv).slice(0, 7);
+}
+
 export interface AdvanceBalanceSnapshot {
   amount: number;
   repaymentMonths: RepaymentTimeline;
@@ -115,7 +175,7 @@ export function getAdvanceBalanceSnapshot(adv: AdvanceRequest): AdvanceBalanceSn
 
 /**
  * Calculates the exact installment amount to deduct in a payroll run:
- * - Never retroactively deducts an advance approved/submitted in a later month.
+ * - Honors emiStartMonth (or takenDate month): returns 0 if payroll month is before start month.
  * - Preserves already-recorded EMI cuts when regenerating an existing payslip (even if the run closed the final EMI).
  * - Caps final installment to remainingAmount so total deductions never overcharge.
  */
@@ -136,9 +196,9 @@ export function getNextInstallmentCut(
 
   if (adv.status !== 'approved') return 0;
 
-  // Prevent deducting a future-month advance on a historical month payslip
-  const originMonth = (adv.approvedAt || adv.submittedAt || '').slice(0, 7);
-  if (month && originMonth && /^\d{4}-\d{2}$/.test(originMonth) && month < originMonth) {
+  // Enforce EMI Start Month (allows backdated advances taken last month to cut in this/selected month!)
+  const startMonth = getEffectiveEmiStartMonth(adv);
+  if (month && startMonth && /^\d{4}-\d{2}$/.test(startMonth) && month < startMonth) {
     return 0;
   }
 
@@ -172,7 +232,9 @@ export function buildAdvanceSlipDetail(adv: AdvanceRequest, basicPay: number, de
     totalPaidAfterThisMonth: totalPaidAfter,
     remainingBalanceAfterThisMonth: remainingAfter,
     basicPayBeforeCut: basicPay,
-    basicPayAfterCut: Math.max(0, basicPay - deductedNow)
+    basicPayAfterCut: Math.max(0, basicPay - deductedNow),
+    takenDate: getEffectiveTakenDate(adv),
+    emiStartMonth: getEffectiveEmiStartMonth(adv)
   };
 }
 
@@ -211,6 +273,8 @@ export function resolveAdvancesForPayroll(
     if (savedDetail) {
       advanceDetails.push({
         ...savedDetail,
+        takenDate: savedDetail.takenDate || getEffectiveTakenDate(adv),
+        emiStartMonth: savedDetail.emiStartMonth || getEffectiveEmiStartMonth(adv),
         basicPayBeforeCut: basicPay,
         basicPayAfterCut: Math.max(0, basicPay - cut)
       });
@@ -219,7 +283,6 @@ export function resolveAdvancesForPayroll(
       if (!existingSlip && adv.lastDeductedMonth !== month) {
         deductionsToDecrement.push({ id: adv.id, amount: cut });
       } else if (existingSlip && adv.status === 'approved' && adv.lastDeductedMonth !== month && adv.deductedInMonth !== month) {
-        // Newly approved advance added to an existing un-edited slip via bulk/regenerate
         deductionsToDecrement.push({ id: adv.id, amount: cut });
       }
     }

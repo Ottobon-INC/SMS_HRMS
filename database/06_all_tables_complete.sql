@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS "sms_hrms_attendance" (
     "punch_type" VARCHAR(50) DEFAULT 'in_office' CHECK ("punch_type" IN ('in_office', 'out_of_office')),
     "punch_note" TEXT,
     "session_number" INTEGER DEFAULT 1,
+    "is_admin_override" BOOLEAN NOT NULL DEFAULT FALSE,
+    "updated_by" VARCHAR(255),
+    "updated_at" TIMESTAMPTZ DEFAULT NOW(),
     "created_at" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT unique_employee_date_session UNIQUE ("employee_id", "date", "session_number")
 );
@@ -110,6 +113,8 @@ CREATE TABLE IF NOT EXISTS "sms_hrms_advance_requests" (
     "admin_note" TEXT,
     "added_by" VARCHAR(255),
     "last_deducted_month" VARCHAR(7),
+    "taken_date" DATE,
+    "emi_start_month" VARCHAR(7),
     "submitted_at" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     "approved_at" TIMESTAMP WITH TIME ZONE,
     "deducted_in_month" VARCHAR(7),

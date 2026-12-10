@@ -207,8 +207,59 @@ export async function approveMissedPunchRequest(
     }
   }
 
-  const todayStr = new Date().toLocaleDateString('en-CA');
+  const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const isToday = missedDate === todayStr;
+
+  // 1b. Count unique mispunch dates in this month up to missedDate to enforce 1-2 Grace / 3+ Half-Day Penalty rule
+  const monthStr = missedDate.slice(0, 7);
+  const [my, mm] = monthStr.split('-').map(Number);
+  const monthEnd = `${monthStr}-${String(new Date(my, mm, 0).getDate()).padStart(2, '0')}`;
+  let occurrenceRank = 1;
+  try {
+    const [{ data: monthAtt }, { data: monthMissed }] = await Promise.all([
+      supabase
+        .from(DB_TABLES.ATTENDANCE)
+        .select('date, status, punch_note, check_in_time')
+        .eq('employee_id', empId)
+        .gte('date', `${monthStr}-01`)
+        .lte('date', monthEnd),
+      supabase
+        .from(DB_TABLES.MISSED_PUNCH_REQUESTS)
+        .select('missed_date, status, admin_note')
+        .eq('employee_id', empId)
+        .gte('missed_date', `${monthStr}-01`)
+        .lte('missed_date', monthEnd)
+    ]);
+    const priorDates = new Set<string>();
+    (monthAtt || []).forEach((r: any) => {
+      if (!r.date || r.date >= missedDate) return;
+      const st = String(r.status || '').toLowerCase();
+      if (st === 'leave' || st === 'weekoff' || st === 'absent') return;
+      const noteLower = String(r.punch_note || '').toLowerCase();
+      if (
+        st === 'mispunch' ||
+        ((noteLower.includes('auto punch-out') || noteLower.includes('auto-closed') || noteLower.includes('[missed punch') || noteLower.includes('missed #')) && (r.check_in_time || st === 'half-day'))
+      ) {
+        priorDates.add(r.date);
+      }
+    });
+    (monthMissed || []).forEach((m: any) => {
+      if (!m.missed_date || m.missed_date >= missedDate) return;
+      const st = String(m.status || '').toLowerCase();
+      const adm = String(m.admin_note || '').toLowerCase();
+      if (st === 'approved' || st === 'pending' || (st === 'rejected' && (adm.includes('auto-resolved') || adm.includes('auto-expired')))) {
+        priorDates.add(m.missed_date);
+      }
+    });
+    occurrenceRank = priorDates.size + 1;
+  } catch (e) {
+    console.warn('Could not compute monthly mispunch occurrence rank:', e);
+  }
+  const isOverGracePenalty = occurrenceRank >= 3;
+  const approvedDbStatus = isOverGracePenalty ? 'Half-day' : 'Present';
+  const policyTag = isOverGracePenalty
+    ? `Missed #${occurrenceRank} (Half-Day Penalty)`
+    : `Missed #${occurrenceRank} (Grace)`;
 
   // 2. Determine exact applied/arrival time from request's createdAt timestamp
   let appliedTimeStr: string;
@@ -256,8 +307,9 @@ export async function approveMissedPunchRequest(
         const { error: updateErr } = await supabase
           .from(DB_TABLES.ATTENDANCE)
           .update({
+            status: approvedDbStatus,
             check_out_time: finalOutTime,
-            punch_note: options?.adminNote || `Closed by Admin — Missed Punch-Out Approved (${shiftLabel})`
+            punch_note: options?.adminNote || `Closed by Admin — Missed Punch-Out Approved (${shiftLabel}) | ${policyTag}`
           })
           .eq('id', session.id);
         if (updateErr) throw updateErr;
@@ -280,8 +332,8 @@ export async function approveMissedPunchRequest(
     if (existingSessions && existingSessions.length > 0) {
       const activeSession = existingSessions[0];
       const updatePayload: any = {
-        status: 'Present',
-        punch_note: options?.adminNote || `Missed Punch-In Approved by Admin (${shiftLabel})`
+        status: approvedDbStatus,
+        punch_note: options?.adminNote || `Missed Punch-In Approved by Admin (${shiftLabel}) | ${policyTag}`
       };
       // Keep existing punch-in time if recorded when employee applied, else use derived appliedTimeStr
       if (!activeSession.check_in_time) {
@@ -305,10 +357,10 @@ export async function approveMissedPunchRequest(
         .insert([{
           employee_id: empId,
           date: missedDate,
-          status: 'Present',
+          status: approvedDbStatus,
           check_in_time: appliedTimeStr,
           check_out_time: isToday ? null : formattedShiftEnd,
-          punch_note: options?.adminNote || `Missed Punch-In Approved by Admin (${shiftLabel})`,
+          punch_note: options?.adminNote || `Missed Punch-In Approved by Admin (${shiftLabel}) | ${policyTag}`,
           session_number: 1
         }]);
       if (insertErr) throw insertErr;
@@ -375,12 +427,15 @@ export async function getMonthlyApprovedMissedPunches(
   empId: string,
   month: string // YYYY-MM
 ): Promise<MissedPunchRequest[]> {
+  const [y, m] = month.split('-').map(Number);
+  const monthEnd = `${month}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
   const { data, error } = await supabase
     .from(DB_TABLES.MISSED_PUNCH_REQUESTS)
     .select('*')
     .eq('employee_id', empId)
     .eq('status', 'approved')
-    .like('missed_date', `${month}%`);
+    .gte('missed_date', `${month}-01`)
+    .lte('missed_date', monthEnd);
 
   if (error) {
     console.warn('Error fetching monthly missed punches:', error);

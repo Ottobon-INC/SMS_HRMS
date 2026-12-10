@@ -159,9 +159,9 @@ export default function App() {
   const { currentUser, currentUserId, login, logout } = useAuth(employees);
   
   const { applyLeave, approveLeave, rejectLeave, deleteLeave, updateBalances } = useLeaves(false, loadData);
-  const { toggleCheckIn, updateAttendance, forceCloseSession } = useAttendance(false, loadData);
-  const { runBulkPayroll, updatePayslip, generateSinglePayslip } = usePayroll(false, loadData);
-  const { submitAdvance, approveAdvance, rejectAdvance, createAdminAdvance, updateAdvancePayment } = useAdvances(false, loadData);
+  const { toggleCheckIn, updateAttendance, adminOverrideAttendance, deleteAttendanceRecord, forceCloseSession } = useAttendance(false, loadData);
+  const { runBulkPayroll, updatePayslip, deletePayslip, generateSinglePayslip } = usePayroll(false, loadData);
+  const { submitAdvance, approveAdvance, rejectAdvance, createAdminAdvance, updateAdvancePayment, deleteAdvance } = useAdvances(false, loadData);
   const { addPin } = useLocationPins(currentUser?.id, false);
   const { tasks, createTask, updateTask, updateTaskStatus, deleteTask } = useTaskModule(employees);
 
@@ -319,15 +319,19 @@ export default function App() {
               onRejectAdvance={rejectAdvance}
               onCreateAdminAdvance={createAdminAdvance}
               onUpdateAdvancePayment={updateAdvancePayment}
+              onDeleteAdvance={deleteAdvance}
               onAddEmployee={addEmployee}
               onUpdateEmployee={updateEmployee}
               onDeleteEmployee={deleteEmployee}
               onUpdateBalances={updateBalances}
               onUpdateAttendance={updateAttendance}
+              onAdminOverrideAttendance={adminOverrideAttendance}
+              onDeleteAttendanceRecord={deleteAttendanceRecord}
               onForceCloseSession={forceCloseSession}
               onRunBulkPayroll={(month: string) => runBulkPayroll(employees, month)}
               onGenerateSinglePayslip={generateSinglePayslip}
               onUpdatePayslip={updatePayslip}
+              onDeletePayslip={deletePayslip}
               onCreateTask={createTask}
               onUpdateTask={updateTask}
               onDeleteTask={deleteTask}

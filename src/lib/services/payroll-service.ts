@@ -110,6 +110,95 @@ export async function savePayslipToSupabase(empId: string, payslip: Payslip): Pr
   }
 }
 
+/**
+ * Deletes a generated payslip (by empId + month or payslipId) and automatically
+ * rolls back any Advance EMI installments that were deducted in that payslip.
+ */
+export async function deletePayslipFromSupabase(params: {
+  empId?: string;
+  month?: string;
+  payslipId?: string;
+}): Promise<void> {
+  try {
+    let query = supabase.from(DB_TABLES.PAYROLL).select('*');
+    if (params.payslipId && /^[0-9a-f-]{36}$/i.test(params.payslipId)) {
+      query = query.eq('id', params.payslipId);
+    } else if (params.empId && params.month) {
+      query = query.eq('employee_id', params.empId).eq('month', params.month);
+    } else {
+      throw new Error('empId and month are required to delete payslip');
+    }
+
+    const { data: existingSlip, error: fetchErr } = await query.maybeSingle();
+    if (fetchErr) throw fetchErr;
+    if (!existingSlip) return;
+
+    const slipMonth = existingSlip.month;
+    const advDetails = existingSlip?.statutory_snapshot?.advanceDetails;
+    if (Array.isArray(advDetails) && advDetails.length > 0) {
+      for (const det of advDetails) {
+        if (!det?.advanceId || !det?.monthlyCut) continue;
+        const { data: adv } = await supabase
+          .from(DB_TABLES.ADVANCE_REQUESTS)
+          .select('*')
+          .eq('id', det.advanceId)
+          .maybeSingle();
+        if (!adv) continue;
+
+        const cut = Math.max(0, Number(det.monthlyCut) || 0);
+        const totalAmt = Math.max(0, Number(adv.amount) || 0);
+        const totalMonths = Math.max(1, Number(adv.repayment_months) || 1);
+        const newPaid = Math.max(0, Number(adv.paid_amount ?? 0) - cut);
+        const newRem = Math.min(totalAmt, Math.max(0, totalAmt - newPaid));
+        const newRemInst = newRem <= 0 ? 0 : Math.min(totalMonths, Number(adv.installments_remaining ?? 0) + 1);
+        const newStatus = newRem <= 0 ? 'deducted' : 'approved';
+
+        const rbPayload = {
+          paid_amount: newPaid,
+          remaining_amount: newRem,
+          installments_remaining: newRemInst,
+          status: newStatus,
+          ...(adv.last_deducted_month === slipMonth ? { last_deducted_month: null } : {}),
+          ...(adv.deducted_in_month === slipMonth && newRem > 0 ? { deducted_in_month: null } : {})
+        };
+
+        const rb = await supabase.from(DB_TABLES.ADVANCE_REQUESTS).update(rbPayload).eq('id', adv.id);
+        if (rb.error) {
+          const { paid_amount, remaining_amount, last_deducted_month, ...legacyRb } = rbPayload;
+          await supabase.from(DB_TABLES.ADVANCE_REQUESTS).update(legacyRb).eq('id', adv.id);
+        }
+      }
+    }
+
+    const { error: delErr } = await supabase
+      .from(DB_TABLES.PAYROLL)
+      .delete()
+      .eq('id', existingSlip.id);
+    if (delErr) throw delErr;
+    return;
+  } catch (directErr: any) {
+    if (typeof window !== 'undefined') {
+      const token = localStorage.getItem('hrms_auth_token');
+      if (token) {
+        const res = await fetch('/api/hrms/payroll/payslip', {
+          method: 'DELETE',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify(params)
+        }).catch(() => null);
+        if (res && res.ok) return;
+        const errJson = res ? await res.json().catch(() => ({})) : {};
+        if (errJson?.error) {
+          throw new Error(errJson.error);
+        }
+      }
+    }
+    throw directErr;
+  }
+}
+
 export async function runBulkPayrollForMonth(employees: Employee[], month: string): Promise<void> {
   if (!Array.isArray(employees) || !month) {
     console.warn("runBulkPayrollForMonth called with invalid arguments", { employees, month });
@@ -135,7 +224,7 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
       { nameKey: 'professionalTax', amount: config.professional_tax }
     ];
 
-    const stats = computeAttendanceStats(month, emp.attendanceRecords || [], emp.leaveRequests || [], emp.joiningDate, emp.missedPunchRequests || []);
+    const stats = computeAttendanceStats(month, emp.attendanceRecords || [], emp.leaveRequests || [], emp.joiningDate, emp.missedPunchRequests || [], emp.shifts || []);
     const dailyPay = stats.workingDays > 0 ? (basic / stats.workingDays) : 0;
 
     const existingPayslip = (emp.payslips || []).find(p => p.month === month);

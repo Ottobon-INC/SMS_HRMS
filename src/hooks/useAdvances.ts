@@ -18,12 +18,17 @@ export function useAdvances(isLocalMode: boolean, loadData: () => Promise<void>)
     await loadData();
   };
 
-  const approveAdvance = async (requestId: string, repaymentMonths?: RepaymentTimeline, adminNote?: string) => {
+  const approveAdvance = async (
+    requestId: string,
+    repaymentMonths?: RepaymentTimeline,
+    adminNote?: string,
+    emiStartMonth?: string
+  ) => {
     if (isLocalMode) {
       alert("Advance approvals require an online database connection.");
       return;
     }
-    await advanceService.approveAdvance(requestId, repaymentMonths, adminNote);
+    await advanceService.approveAdvance(requestId, repaymentMonths, adminNote, emiStartMonth);
     await loadData();
   };
 
@@ -54,11 +59,21 @@ export function useAdvances(isLocalMode: boolean, loadData: () => Promise<void>)
     await loadData();
   };
 
+  const deleteAdvance = async (requestId: string) => {
+    if (isLocalMode) {
+      alert("Advance deletions require an online database connection.");
+      return;
+    }
+    await advanceService.deleteAdvance(requestId);
+    await loadData();
+  };
+
   return {
     submitAdvance,
     approveAdvance,
     rejectAdvance,
     createAdminAdvance,
-    updateAdvancePayment
+    updateAdvancePayment,
+    deleteAdvance
   };
 }

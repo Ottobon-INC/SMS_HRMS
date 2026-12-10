@@ -20,4 +20,6 @@ export interface AdvanceRequest {
   adminNote?: string;
   addedBy?: string; // admin ID if added directly by admin
   lastDeductedMonth?: string; // YYYY-MM to prevent duplicate deduction in same month
+  takenDate?: string; // YYYY-MM-DD when money was given/taken
+  emiStartMonth?: string; // YYYY-MM month when EMI deductions begin
 }

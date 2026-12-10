@@ -1,6 +1,5 @@
 import { AttendanceStatus, PunchType } from '../types';
 import * as attendanceService from '../lib/services/attendance-service';
-import * as leaveService from '../lib/services/leave-service';
 import { checkGeofence, resolveAllowedLocations } from '../lib/geofence';
 
 /** Helper: get GPS position with a configurable timeout and accuracy mode */
@@ -39,8 +38,8 @@ export function useAttendance(isLocalMode: boolean, loadData: () => Promise<void
           };
         }
       }
-    } catch {}
-    
+    } catch { }
+
     try {
       let locationStr: string | undefined = undefined;
       let latLngStr: string | undefined = undefined;
@@ -72,8 +71,8 @@ export function useAttendance(isLocalMode: boolean, loadData: () => Promise<void
           locationStr = isCurrentlyCheckedIn
             ? "Punch-out - Location Unknown (GPS Unavailable)"
             : punchType === 'system_terminal'
-            ? "Office Workstation / Lab Terminal (Desktop)"
-            : "Camp / Field Duty - Location Unknown (GPS Unavailable)";
+              ? "Office Workstation / Lab Terminal (Desktop)"
+              : "Camp / Field Duty - Location Unknown (GPS Unavailable)";
           latLngStr = "0,0";
         } else {
           let errMsg = "Could not get your GPS location. Please ensure location services are enabled on your device.";
@@ -136,7 +135,7 @@ export function useAttendance(isLocalMode: boolean, loadData: () => Promise<void
         }
       } else if (isCampOrField) {
         locationStr = locationStr ? `Camp/Field (${locationStr})` : 'Camp / Field Assignment';
-        
+
         // Dispatch real-time alert for Admin notification
         try {
           window.dispatchEvent(new CustomEvent('hrms:outside-camp-alert', {
@@ -157,7 +156,7 @@ export function useAttendance(isLocalMode: boolean, loadData: () => Promise<void
             timestamp: new Date().toISOString()
           });
           localStorage.setItem('hrms_admin_alerts', JSON.stringify(cachedAlerts.slice(0, 50)));
-        } catch {}
+        } catch { }
       } else if (isSystemTerminal) {
         locationStr = locationStr || 'Office Workstation / Lab Terminal';
       }
@@ -177,7 +176,7 @@ export function useAttendance(isLocalMode: boolean, loadData: () => Promise<void
         // 2. Seamlessly clock in for today's session
         await attendanceService.clockInEmployee(empId, locationStr, latLngStr, photoData, punchType, punchNote);
       }
-      
+
       await loadData();
       return { success: true };
     } catch (err: any) {
@@ -187,23 +186,36 @@ export function useAttendance(isLocalMode: boolean, loadData: () => Promise<void
     }
   };
 
-  const updateAttendance = async (empId: string, date: string, status: AttendanceStatus, checkIn?: string, checkOut?: string) => {
+  const updateAttendance = async (
+    empId: string,
+    date: string,
+    status: AttendanceStatus,
+    checkIn?: string,
+    checkOut?: string
+  ) => {
     if (isLocalMode) {
       alert("Attendance can only be edited in online mode.");
       return;
     }
-    
     await attendanceService.updateAttendanceRecord(empId, date, status, checkIn, checkOut);
-    
-    // Apply leave penalty if marked absent
-    if (status === 'absent') {
-      try {
-        await leaveService.deductPenaltyLeave(empId, 'casual', 2); // Deduct 2 days from casual leave
-      } catch (err) {
-        console.warn("Could not deduct leave penalty:", err);
-      }
+    await loadData();
+  };
+
+  const adminOverrideAttendance = async (input: attendanceService.AdminAttendanceOverrideInput) => {
+    if (isLocalMode) {
+      alert("Attendance can only be edited in online mode.");
+      return;
     }
-    
+    await attendanceService.adminOverrideAttendance(input);
+    await loadData();
+  };
+
+  const deleteAttendanceRecord = async (params: { recordId?: string; empId?: string; date?: string }) => {
+    if (isLocalMode) {
+      alert("Attendance can only be deleted in online mode.");
+      return;
+    }
+    await attendanceService.deleteAdminAttendanceRecord(params);
     await loadData();
   };
 
@@ -212,19 +224,21 @@ export function useAttendance(isLocalMode: boolean, loadData: () => Promise<void
       alert("Attendance can only be edited in online mode.");
       return;
     }
-    
+
     try {
       await attendanceService.forceCloseAttendanceSession(empId, date, time);
     } catch (err) {
       console.error("Error in force close session:", err);
     }
-    
+
     await loadData();
   };
 
   return {
     toggleCheckIn,
     updateAttendance,
+    adminOverrideAttendance,
+    deleteAttendanceRecord,
     forceCloseSession
   };
 }

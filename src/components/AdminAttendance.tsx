@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Calendar, UserCheck, AlertCircle, ArrowLeft, Users, Check, Moon, HelpCircle, MapPin, Clock, FileWarning, CheckCircle, XCircle } from 'lucide-react';
+import { Calendar, UserCheck, AlertCircle, ArrowLeft, Users, Check, Moon, HelpCircle, MapPin, Clock, FileWarning, CheckCircle, XCircle, Trash2, ShieldCheck, Save } from 'lucide-react';
 import { Language, Employee, AttendanceStatus, MissedPunchRequest } from '../types';
 import { translations } from '../translations';
 import { generateMonthOptions, formatMonth, getIstDateStr } from '../lib/utils';
@@ -9,11 +9,30 @@ import { resolveDayAttendance } from '../lib/utils/attendance-mispunch';
 interface AdminAttendanceProps {
   language: Language;
   employees: Employee[];
-  onUpdateAttendance: (empId: string, date: string, status: AttendanceStatus) => void;
+  onUpdateAttendance: (empId: string, date: string, status: AttendanceStatus, checkIn?: string, checkOut?: string) => void | Promise<void>;
+  onAdminOverrideAttendance?: (input: {
+    empId: string;
+    date: string;
+    status: AttendanceStatus;
+    checkInTime?: string | null;
+    checkOutTime?: string | null;
+    punchNote?: string | null;
+    sessionId?: string;
+    consolidateSessions?: boolean;
+    isAdminOverride?: boolean;
+  }) => Promise<void>;
+  onDeleteAttendanceRecord?: (params: { recordId?: string; empId?: string; date?: string }) => Promise<void>;
   onForceCloseSession?: (empId: string, date: string, time?: string) => void;
 }
 
-export default function AdminAttendance({ language, employees, onUpdateAttendance, onForceCloseSession }: AdminAttendanceProps) {
+export default function AdminAttendance({
+  language,
+  employees,
+  onUpdateAttendance,
+  onAdminOverrideAttendance,
+  onDeleteAttendanceRecord,
+  onForceCloseSession
+}: AdminAttendanceProps) {
   const t = translations[language];
 
   // Filters
@@ -21,6 +40,27 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
   const [selectedMonth, setSelectedMonth] = useState(monthOptions[0] || '2026-07');
   const [editTarget, setEditTarget] = useState<{ empId: string, date: string, status: AttendanceStatus | 'blank' } | null>(null);
   const [showInactive, setShowInactive] = useState(false);
+
+  // Full unrestricted Admin Modal Edit state
+  const [draftStatus, setDraftStatus] = useState<AttendanceStatus>('present');
+  const [draftCheckIn, setDraftCheckIn] = useState('');
+  const [draftCheckOut, setDraftCheckOut] = useState('');
+  const [draftPunchNote, setDraftPunchNote] = useState('');
+  const [consolidateSessions, setConsolidateSessions] = useState(true);
+  const [isSavingModal, setIsSavingModal] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
+
+  const openDayModal = (emp: Employee, dayStr: string, status: AttendanceStatus | 'blank') => {
+    const resolved = resolveDayAttendance(emp, dayStr, todayStr);
+    const effective = resolved.status === 'blank' ? 'present' : resolved.status;
+    setDraftStatus(effective);
+    setDraftCheckIn(resolved.punchInTime ? resolved.punchInTime.slice(0, 8) : '');
+    setDraftCheckOut(resolved.punchOutTime ? resolved.punchOutTime.slice(0, 8) : '');
+    setDraftPunchNote(resolved.rec?.punchNote || resolved.combinedNote || '');
+    setConsolidateSessions(true);
+    setModalError(null);
+    setEditTarget({ empId: emp.id, date: dayStr, status });
+  };
 
   const todayStr = getIstDateStr();
 
@@ -129,13 +169,18 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
     const cells = daysArray.map(dayNum => {
       const dayStr = formatDayNum(dayNum);
       const resolved = resolveDayAttendance(emp, dayStr, todayStr);
-      if (resolved.isMispunch) {
+      if (resolved.isMispunch && resolved.isHalfDayPenalty) {
+        mispunchCount += 1;
+        halfDayCount += 1;
+        presentCount += 0.5;
+      } else if (resolved.isMispunch) {
         mispunchCount += 1;
         presentCount += 1;
       } else if (resolved.status === 'present') {
         presentCount += 1;
       } else if (resolved.status === 'half-day') {
         halfDayCount += 1;
+        presentCount += 0.5;
       } else if (resolved.status === 'leave') {
         leaveCount += 1;
       } else if (resolved.status === 'absent') {
@@ -355,7 +400,7 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
                           className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200"
                           title="Present days this month (includes mispunch days)"
                         >
-                          P:{presentCount}
+                          P:{Number.isInteger(presentCount) ? presentCount : presentCount.toFixed(1)}
                         </span>
                         <span
                           className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${mispunchCount > 0 ? 'bg-purple-100 text-purple-800 border-purple-300' : 'bg-slate-50 text-slate-400 border-slate-200'}`}
@@ -385,7 +430,7 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
 
                       // Render grid square
                       return (
-                        <td key={dayNum} className="p-1 text-center" onClick={() => setEditTarget({ empId: emp.id, date: dayStr, status })}>
+                        <td key={dayNum} className="p-1 text-center" onClick={() => openDayModal(emp, dayStr, status)}>
                           <div
                             className={`w-5 h-5 mx-auto rounded-sm flex items-center justify-center text-[8px] font-bold font-sans cursor-pointer hover:ring-2 hover:ring-teal-400 ${penaltyRing} ${status === 'present' ? 'bg-emerald-500 text-white' :
                               status === 'absent' ? 'bg-rose-500 text-white' :
@@ -511,7 +556,14 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
               <div className="grid grid-cols-2 gap-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-100 text-xs">
                 <div>
                   <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Selected Date</span>
-                  <p className="font-bold text-slate-700 mt-0.5">{editTarget.date}</p>
+                  <p className="font-bold text-slate-700 mt-0.5 flex items-center gap-1.5">
+                    <span>{editTarget.date}</span>
+                    {resolvedDay.isAdminOverride && (
+                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-teal-100 text-teal-800 border border-teal-200 inline-flex items-center gap-1">
+                        <ShieldCheck className="w-2.5 h-2.5" /> Admin Override
+                      </span>
+                    )}
+                  </p>
                 </div>
                 <div>
                   <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Assigned Shift</span>
@@ -524,39 +576,73 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
                 const note = resolvedDay.combinedNote;
                 const lowerNote = note.toLowerCase();
 
-                // 0. Mispunch Day (always surfaces Purple Mispunch rationale; counts as Present + Mispunch)
+                // 0. Mispunch Day (always surfaces clear WHY cause, #X of Y occurrence rank, and Grace vs Half-Day rule)
                 if (isMispunchDay) {
+                  const diag = resolvedDay.mispunchDiagnostics;
+                  const occNum = diag?.occurrenceNumber ?? 1;
+                  const totalMo = diag?.monthlyTotal ?? empMonthlyMispunches;
                   return (
-                    <div className="bg-purple-50 border border-purple-200 rounded-2xl p-4 text-xs text-purple-900 space-y-1.5 shadow-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 font-bold text-sm text-purple-800">
-                          <FileWarning className="w-4 h-4 text-purple-600 shrink-0" />
+                    <div className={`border rounded-2xl p-4 text-xs space-y-2.5 shadow-xs ${
+                      resolvedDay.isHalfDayPenalty
+                        ? 'bg-amber-50/90 border-amber-300 text-amber-950'
+                        : 'bg-purple-50 border-purple-200 text-purple-950'
+                    }`}>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-bold text-sm">
+                          <FileWarning className={`w-4 h-4 shrink-0 ${resolvedDay.isHalfDayPenalty ? 'text-amber-600' : 'text-purple-600'}`} />
                           <span>
-                            Mispunch Recorded {resolvedDay.isHalfDayPenalty ? '— Half-Day Deduction Applied' : '— Counted as Present'}
+                            Mispunch #{occNum} of {totalMo} — {resolvedDay.isHalfDayPenalty ? 'Half-Day Penalty (0.5d Cut)' : 'Grace Applied (Counted as Present)'}
                           </span>
                         </div>
-                        <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-purple-200 text-purple-800 shrink-0">
-                          {empMonthlyMispunches} in {selectedMonth}
+                        <span className={`text-[10px] font-black px-2 py-0.5 rounded-full shrink-0 ${
+                          resolvedDay.isHalfDayPenalty ? 'bg-amber-200 text-amber-900' : 'bg-purple-200 text-purple-800'
+                        }`}>
+                          #{occNum} in {selectedMonth}
                         </span>
                       </div>
-                      <p className="text-purple-800 text-[11px] leading-relaxed">
-                        This employee had a mispunch on <strong>{editTarget.date}</strong>. It is flagged as <strong>Mispunch (M)</strong> in the matrix and counted toward both <strong>Present</strong> attendance and <strong>Mispunches</strong>.
+
+                      {diag && (
+                        <div className={`p-3 rounded-xl border space-y-1.5 ${
+                          resolvedDay.isHalfDayPenalty
+                            ? 'bg-white/80 border-amber-200'
+                            : 'bg-white/80 border-purple-200'
+                        }`}>
+                          <p className="text-[11px] font-extrabold text-slate-800">
+                            Why Mispunch Happened: <span className={resolvedDay.isHalfDayPenalty ? 'text-amber-800' : 'text-purple-800'}>{diag.causeTitle}</span>
+                          </p>
+                          <p className="text-[11px] text-slate-700 leading-relaxed">
+                            {diag.causeDetail}
+                          </p>
+                          <p className="text-[10px] font-mono text-slate-500 pt-1 border-t border-slate-100">
+                            {diag.timingComparison}
+                          </p>
+                        </div>
+                      )}
+
+                      <p className="text-[11px] leading-relaxed font-medium">
+                        <strong>Company Policy Rule:</strong> 1st &amp; 2nd mispunches in a month are <strong>Grace (₹0 cut, Full Present)</strong>; from the <strong>3rd mispunch onwards</strong>, every occurrence incurs a <strong>0.5-Day (Half-Day) deduction</strong>.
                         {resolvedDay.isHalfDayPenalty
-                          ? ' Because this exceeded the 2 free monthly mispunches, a 0.5-Day Half-Day deduction applies.'
-                          : ' Monthly policy: 1st & 2nd mispunches are Grace (₹0 deduction); 3rd+ mispunches incur a 0.5-Day cut.'}
+                          ? ` This was occurrence #${occNum} (or marked Half-Day), so 0.5-Day Present + 0.5-Day Cut applies.`
+                          : ` This was occurrence #${occNum} (within Grace limit), so full Present is retained.`}
                       </p>
+
                       {resolvedDay.missedRequests.length > 0 && (
-                        <div className="space-y-1 mt-1">
+                        <div className="space-y-1">
                           {resolvedDay.missedRequests.map(req => (
-                            <div key={req.id} className="text-[10px] bg-purple-100/70 px-2.5 py-1.5 rounded-lg border border-purple-200 text-purple-900">
-                              <strong>{req.punchType === 'in' ? 'Missed Punch-In' : 'Missed Punch-Out'}</strong> • Status: <strong className="uppercase">{req.status}</strong>{req.reason ? ` — ${req.reason}` : req.adminNote ? ` — ${req.adminNote}` : ''}
+                            <div key={req.id} className="text-[10px] bg-white/70 px-2.5 py-1.5 rounded-lg border border-purple-200 text-slate-800 space-y-0.5">
+                              <div>
+                                <strong>{req.punchType === 'in' ? 'Missed Punch-In Request' : 'Missed Punch-Out Request'}</strong> • Status: <strong className="uppercase">{req.status}</strong>
+                                {req.resolvedBy ? ` (by ${req.resolvedBy})` : ''}
+                              </div>
+                              {req.reason && <div>Employee Reason: "{req.reason}"</div>}
+                              {req.adminNote && <div className="text-slate-500">System/Admin Note: {req.adminNote}</div>}
                             </div>
                           ))}
                         </div>
                       )}
                       {note && (
-                        <p className="text-[10px] font-mono bg-purple-100/60 px-2.5 py-1.5 rounded-lg border border-purple-200 text-purple-900">
-                          Note: {note}
+                        <p className="text-[10px] font-mono bg-white/60 px-2.5 py-1.5 rounded-lg border border-purple-200/80 text-slate-700">
+                          System Log: {note}
                         </p>
                       )}
                     </div>
@@ -792,38 +878,247 @@ export default function AdminAttendance({ language, employees, onUpdateAttendanc
                 </div>
               )}
 
-              {/* Status Override Buttons */}
-              <div className="pt-2">
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-2">
-                  Update Attendance Status
-                </span>
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
-                  {(['present', 'absent', 'half-day', 'leave', 'weekoff', 'mispunch'] as AttendanceStatus[]).map(statusOption => (
+              {/* Multi-Session Logs on this Date (if > 1 row exists in DB) */}
+              {resolvedDay.dayRecords.length > 1 && (
+                <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-3.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-amber-900">
+                      Multiple Sessions Found ({resolvedDay.dayRecords.length} rows)
+                    </span>
+                    <label className="flex items-center gap-1.5 text-[10px] font-bold text-amber-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={consolidateSessions}
+                        onChange={e => setConsolidateSessions(e.target.checked)}
+                        className="rounded text-teal-600"
+                      />
+                      Consolidate to 1 row on Save
+                    </label>
+                  </div>
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                    {resolvedDay.dayRecords.map((sess, idx) => (
+                      <div key={sess.id || idx} className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded-xl border border-amber-100 text-[11px]">
+                        <div>
+                          <span className="font-bold text-slate-700">#{sess.sessionNumber ?? idx + 1}</span>
+                          <span className="ml-2 uppercase font-bold text-teal-700">{sess.status}</span>
+                          <span className="ml-2 font-mono text-slate-500">
+                            {sess.checkInTime || '--:--'} → {sess.checkOutTime || '--:--'}
+                          </span>
+                        </div>
+                        {onDeleteAttendanceRecord && sess.id && (
+                          <button
+                            type="button"
+                            disabled={isSavingModal}
+                            onClick={async () => {
+                              try {
+                                setIsSavingModal(true);
+                                await onDeleteAttendanceRecord({ recordId: sess.id });
+                                setEditTarget(null);
+                              } catch (err: any) {
+                                setModalError(err?.message || 'Failed to delete session.');
+                              } finally {
+                                setIsSavingModal(false);
+                              }
+                            }}
+                            className="p-1 text-rose-500 hover:bg-rose-50 rounded-lg cursor-pointer"
+                            title="Delete this session row"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Unrestricted Admin Log Editor (Status, Times, Note, Delete) */}
+              <div className="pt-3 border-t border-slate-100 space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-black text-slate-500 uppercase tracking-wider">
+                    Unrestricted Admin Log Editor
+                  </span>
+                  {resolvedDay.isAdminOverride && onAdminOverrideAttendance && (
+                    <button
+                      type="button"
+                      disabled={isSavingModal}
+                      onClick={async () => {
+                        try {
+                          setIsSavingModal(true);
+                          await onAdminOverrideAttendance({
+                            empId: editTarget.empId,
+                            date: editTarget.date,
+                            status: draftStatus,
+                            checkInTime: draftCheckIn || null,
+                            checkOutTime: draftCheckOut || null,
+                            punchNote: draftPunchNote,
+                            isAdminOverride: false
+                          });
+                          setEditTarget(null);
+                        } catch (err: any) {
+                          setModalError(err?.message || 'Failed to release override.');
+                        } finally {
+                          setIsSavingModal(false);
+                        }
+                      }}
+                      className="text-[10px] font-bold text-slate-500 hover:text-teal-700 underline cursor-pointer"
+                    >
+                      Release Override Lock
+                    </button>
+                  )}
+                </div>
+
+                {/* Status Selector Pills */}
+                <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
+                  {(['present', 'absent', 'half-day', 'leave', 'weekoff', 'mispunch', 'holiday'] as AttendanceStatus[]).map(statusOption => (
                     <button
                       key={statusOption}
-                      onClick={() => {
-                        onUpdateAttendance(editTarget.empId, editTarget.date, statusOption);
-                        setEditTarget(null);
-                      }}
-                      className={`py-2 px-1 rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer border ${currentEffectiveStatus === statusOption
-                        ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
-                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                        }`}
+                      type="button"
+                      onClick={() => setDraftStatus(statusOption)}
+                      className={`py-2 px-1 rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer border ${
+                        draftStatus === statusOption
+                          ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
+                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                      }`}
                     >
-                      {statusOption === 'half-day' ? 'Half' : statusOption === 'weekoff' ? 'Weekoff' : statusOption}
+                      {statusOption === 'half-day' ? 'Half' : statusOption === 'weekoff' ? 'WO' : statusOption}
                     </button>
                   ))}
                 </div>
+
+                {/* Editable Punch-In & Punch-Out Times */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Punch-In Time</label>
+                      {draftCheckIn && (
+                        <button type="button" onClick={() => setDraftCheckIn('')} className="text-[10px] text-rose-500 font-bold cursor-pointer">
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="time"
+                      step="1"
+                      value={draftCheckIn}
+                      onChange={e => setDraftCheckIn(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Punch-Out Time</label>
+                      {draftCheckOut && (
+                        <button type="button" onClick={() => setDraftCheckOut('')} className="text-[10px] text-rose-500 font-bold cursor-pointer">
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="time"
+                      step="1"
+                      value={draftCheckOut}
+                      onChange={e => setDraftCheckOut(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                    />
+                  </div>
+                </div>
+
+                {/* Editable Admin / Punch Note */}
+                <div>
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+                    Admin Note / Remarks
+                  </label>
+                  <input
+                    type="text"
+                    value={draftPunchNote}
+                    onChange={e => setDraftPunchNote(e.target.value)}
+                    placeholder="Add reason or note for attendance log..."
+                    className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                  />
+                </div>
+
+                {modalError && (
+                  <p className="text-xs font-bold text-rose-600 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+                    {modalError}
+                  </p>
+                )}
               </div>
 
-              {/* Modal Footer */}
-              <div className="flex justify-end pt-3 border-t border-slate-100">
-                <button
-                  onClick={() => setEditTarget(null)}
-                  className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 rounded-xl text-xs font-bold uppercase transition-colors text-slate-700 cursor-pointer"
-                >
-                  Close
-                </button>
+              {/* Modal Footer: Delete Day, Cancel, Save Changes */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                {onDeleteAttendanceRecord && (resolvedDay.dayRecords.length > 0 || resolvedDay.dayLogs.length > 0) ? (
+                  <button
+                    type="button"
+                    disabled={isSavingModal}
+                    onClick={async () => {
+                      if (!window.confirm(`Delete all attendance log rows for ${emp.name} on ${editTarget.date}?`)) return;
+                      try {
+                        setIsSavingModal(true);
+                        await onDeleteAttendanceRecord({ empId: editTarget.empId, date: editTarget.date });
+                        setEditTarget(null);
+                      } catch (err: any) {
+                        setModalError(err?.message || 'Failed to delete day attendance log.');
+                      } finally {
+                        setIsSavingModal(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-40"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete Day Log</span>
+                  </button>
+                ) : <div />}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isSavingModal}
+                    onClick={() => setEditTarget(null)}
+                    className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 rounded-xl text-xs font-bold uppercase transition-colors text-slate-700 cursor-pointer"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingModal}
+                    onClick={async () => {
+                      try {
+                        setIsSavingModal(true);
+                        setModalError(null);
+                        if (onAdminOverrideAttendance) {
+                          await onAdminOverrideAttendance({
+                            empId: editTarget.empId,
+                            date: editTarget.date,
+                            status: draftStatus,
+                            checkInTime: draftCheckIn.trim() || null,
+                            checkOutTime: draftCheckOut.trim() || null,
+                            punchNote: draftPunchNote.trim() || null,
+                            consolidateSessions,
+                            isAdminOverride: true
+                          });
+                        } else {
+                          await onUpdateAttendance(
+                            editTarget.empId,
+                            editTarget.date,
+                            draftStatus,
+                            draftCheckIn.trim() || undefined,
+                            draftCheckOut.trim() || undefined
+                          );
+                        }
+                        setEditTarget(null);
+                      } catch (err: any) {
+                        setModalError(err?.message || 'Failed to save attendance log changes.');
+                      } finally {
+                        setIsSavingModal(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-5 py-2.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold uppercase transition-colors shadow-sm cursor-pointer disabled:opacity-40"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{isSavingModal ? 'Saving...' : 'Save Changes'}</span>
+                  </button>
+                </div>
               </div>
 
             </div>
