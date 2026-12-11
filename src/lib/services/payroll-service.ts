@@ -241,6 +241,8 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
       const expectedAbsent = stats.absentDays > 0 ? Math.round(stats.absentDays * 2 * dailyPay) : 0;
       const existingMissed = (existingPayslip.deductions || []).find(d => d.nameKey === 'missedPunchPenalty')?.amount ?? 0;
       const expectedMissed = (stats.missedPunchPenaltyHalfDays || 0) > 0 ? Math.round(stats.missedPunchPenaltyHalfDays * 0.5 * dailyPay) : 0;
+      const existingHalfDay = (existingPayslip.deductions || []).find(d => d.nameKey === 'halfDayPenalty')?.amount ?? 0;
+      const expectedHalfDay = (stats.halfDayPenaltyDays || 0) > 0 ? Math.round(stats.halfDayPenaltyDays * 0.5 * dailyPay) : 0;
       const existingAdvAmount = existingPayslip.advanceMoneyTaken ? Number(existingPayslip.advanceMoneyAmount || 0) : 0;
 
       const isOutOfSync =
@@ -253,6 +255,7 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
         existingLop !== expectedLop ||
         existingAbsent !== expectedAbsent ||
         existingMissed !== expectedMissed ||
+        existingHalfDay !== expectedHalfDay ||
         existingAdvAmount !== resolvedAdv.totalCut;
 
       if (!isOutOfSync) {
@@ -282,11 +285,19 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
       });
     }
 
-    // Missed Punch Penalty deduction: 0.5 day cut per penalty half day
+    // Missed Punch Penalty deduction: 0.5 day cut per penalty occurrence (#3, #6+)
     if ((stats.missedPunchPenaltyHalfDays || 0) > 0) {
       deductions.push({
         nameKey: 'missedPunchPenalty',
         amount: Math.round(stats.missedPunchPenaltyHalfDays * 0.5 * dailyPay)
+      });
+    }
+
+    // Explicit Non-Mispunch Half-Day Cut: 0.5 day cut per half-day
+    if ((stats.halfDayPenaltyDays || 0) > 0) {
+      deductions.push({
+        nameKey: 'halfDayPenalty',
+        amount: Math.round(stats.halfDayPenaltyDays * 0.5 * dailyPay)
       });
     }
 

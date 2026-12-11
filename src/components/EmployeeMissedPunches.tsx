@@ -47,8 +47,8 @@ export default function EmployeeMissedPunches({ language, currentUser }: Employe
       return;
     }
 
-    // Check date bounds
-    const todayStr = new Date().toLocaleDateString('en-CA');
+    // Check date bounds in IST
+    const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     const isToday = applyDate === todayStr;
 
     if (applyDate > todayStr) {
@@ -70,11 +70,12 @@ export default function EmployeeMissedPunches({ language, currentUser }: Employe
       return;
     }
 
-    // Attendance state validation
-    const dayRecord = (currentUser.attendanceRecords || []).find(r => r.date === applyDate);
-    const dayLog = (currentUser.checkInLogs || []).find(l => l.date === applyDate);
-    const hasCheckIn = !!(dayRecord?.checkInTime || dayLog?.checkInTime);
-    const recordedCheckInTime = dayRecord?.checkInTime || dayLog?.checkInTime;
+    // Attendance state validation across all sessions on that date
+    const dayRecords = (currentUser.attendanceRecords || []).filter(r => r.date === applyDate);
+    const dayLogs = (currentUser.checkInLogs || []).filter(l => l.date === applyDate);
+    const recordedCheckInTime = dayRecords.find(r => r.checkInTime)?.checkInTime || dayLogs.find(l => l.checkInTime)?.checkInTime;
+    const hasCheckIn = Boolean(recordedCheckInTime);
+    const dayRecord = dayRecords[0];
 
     if (applyType === 'out') {
       if (!hasCheckIn) {
@@ -131,12 +132,12 @@ export default function EmployeeMissedPunches({ language, currentUser }: Employe
     }
   };
 
-  // Date helpers for date picker
-  const getTodayStr = () => new Date().toLocaleDateString('en-CA');
+  // Date helpers for date picker (IST)
+  const getTodayStr = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const getYesterdayStr = () => {
-    const y = new Date();
-    y.setDate(y.getDate() - 1);
-    return y.toLocaleDateString('en-CA');
+    const todayIst = getTodayStr();
+    const [y, m, d] = todayIst.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
   };
 
   return (
@@ -164,22 +165,24 @@ export default function EmployeeMissedPunches({ language, currentUser }: Employe
         </button>
       </div>
 
-      {/* Policy Card */}
+      {/* Policy Card (2-Cycle Rule matching Auto Punch-Out) */}
       <div className="bg-amber-50/60 border border-amber-200/80 rounded-2xl p-5 text-xs text-amber-900 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="font-bold flex items-center gap-2 text-amber-800">
             <FileWarning className="w-4 h-4 text-amber-600" />
-            <span>{language === 'te' ? 'మిస్డ్ పంచ్ కటింగ్ నిబంధనలు (Missed Punch Policy):' : 'Missed Punch Deduction Policy:'}</span>
+            <span>{language === 'te' ? 'మిస్డ్ & ఆటో పంచ్-అవుట్ కటింగ్ నిబంధనలు (2-Cycle Policy):' : 'Missed Punch & Auto Punch-Out Deduction Policy (2 Cycles):'}</span>
           </div>
           <p className="text-amber-700 leading-relaxed">
             {language === 'te'
-              ? '1 మరియు 2 మిస్డ్ పంచ్‌లు: ఉచితం / గ్రేస్ (₹0). 3వ మిస్డ్ పంచ్ నుండి ప్రతి ఒక్క మిస్డ్ పంచ్‌కు నేరుగా 0.5 రోజు (హాఫ్-డే) కట్ అవుతుంది (బఫర్ పీరియడ్ లేదు).'
-              : '1st & 2nd missed punches: Free / Grace (₹0). From the 3rd missed punch onwards, every single missed punch directly incurs a 0.5 day (Half-Day) deduction.'}
+              ? 'సైకిల్ 1: #1 & #2 గ్రేస్ (₹0), #3 హాఫ్-డే కట్. సైకిల్ 2: #4 & #5 గ్రేస్ (₹0), #6 నుండి ప్రతి మిస్డ్ లేదా ఆటో పంచ్-అవుట్‌కు 0.5 రోజు కట్ అవుతుంది.'
+              : 'Cycle 1: #1 & #2 Grace (₹0), #3 Half-Day Cut (0.5d). Cycle 2: #4 & #5 Grace (₹0), from #6 onwards every Missed Punch or Auto Punch-Out incurs a 0.5-day cut.'}
           </p>
         </div>
         <div className="flex flex-wrap gap-2 text-[11px] font-mono shrink-0">
-          <span className="bg-white/80 border border-amber-200 px-2.5 py-1 rounded-lg">1–2: ₹0 (Grace)</span>
-          <span className="bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-lg font-bold">3+: 0.5 Cut / punch</span>
+          <span className="bg-white/80 border border-amber-200 px-2.5 py-1 rounded-lg">1–2: Grace</span>
+          <span className="bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-lg font-bold">3rd: 0.5d Cut</span>
+          <span className="bg-white/80 border border-amber-200 px-2.5 py-1 rounded-lg">4–5: Grace</span>
+          <span className="bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-lg font-bold">6+: 0.5d Cut</span>
         </div>
       </div>
 

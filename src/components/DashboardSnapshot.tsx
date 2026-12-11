@@ -156,9 +156,13 @@ export default function DashboardSnapshot({ language, currentUser, isCheckedIn, 
     if (!missedPunchDate) return;
     setIsSubmittingRequest(true);
     try {
-      await submitMissedPunchRequest(currentUser.id, missedPunchDate, missedPunchType, missedPunchReason);
-      if (missedPunchType === 'in') {
-        // Start active attendance session so employee can complete their 8 hours and punch out
+      const todayIstStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+      const shouldStartTodaySession = missedPunchType === 'in' && missedPunchDate === todayIstStr;
+      await submitMissedPunchRequest(currentUser.id, missedPunchDate, missedPunchType, missedPunchReason, {
+        deferCheckInToCaller: shouldStartTodaySession
+      });
+      if (shouldStartTodaySession) {
+        // Start active attendance session once with GPS so employee can complete their 8 hours and punch out
         await onToggleCheckIn(undefined, 'in_office', `[Missed Punch-In: ${missedPunchReason}]`);
       }
       setRequestSubmitted(true);

@@ -2,13 +2,17 @@ import { supabase } from '../supabase-client';
 import { DB_TABLES } from '../../core/database.tables';
 import { MissedPunchRequest, MissedPunchStatus } from '../../types';
 import { getIstDateStr } from '../utils';
+import { calculateMissedPunchPenaltyHalfDays, isMispunchPenaltyOccurrence } from '../utils/attendance-mispunch';
+
+export { calculateMissedPunchPenaltyHalfDays };
 
 /** Employee submits a missed punch request */
 export async function submitMissedPunchRequest(
   empId: string,
   missedDate: string,
   punchType: 'in' | 'out',
-  reason?: string
+  reason?: string,
+  options?: { deferCheckInToCaller?: boolean }
 ): Promise<void> {
   // Prevent duplicate: if a pending request already exists for that date and type, skip
   const { data: existing } = await supabase
@@ -34,9 +38,9 @@ export async function submitMissedPunchRequest(
 
   if (error) throw error;
 
-  // If applying for Missed Punch-In on today's date, ensure an active session is started immediately
+  // If applying for Missed Punch-In on today's date (and caller won't handle check-in), ensure an active session starts once
   const todayStr = getIstDateStr();
-  if (punchType === 'in' && missedDate === todayStr) {
+  if (punchType === 'in' && missedDate === todayStr && !options?.deferCheckInToCaller) {
     try {
       const { data: existingRows } = await supabase
         .from(DB_TABLES.ATTENDANCE)
@@ -184,9 +188,10 @@ export async function approveMissedPunchRequest(
   }
 ): Promise<void> {
   // 1. Resolve scheduled shift (from options or Duty Roster lookup)
+  let hasExplicitRoster = Boolean(options?.scheduledShift?.shiftStart);
   let shiftStart = options?.scheduledShift?.shiftStart || '09:00';
-  let shiftEnd = options?.scheduledShift?.shiftEnd || '18:00';
-  let shiftLabel = options?.scheduledShift?.shiftLabel || 'General Shift';
+  let shiftEnd = options?.scheduledShift?.shiftEnd || '17:00';
+  let shiftLabel = options?.scheduledShift?.shiftLabel || 'Open Window (06:00–10:30)';
 
   if (!options?.scheduledShift) {
     try {
@@ -198,6 +203,7 @@ export async function approveMissedPunchRequest(
         .maybeSingle();
 
       if (rosterShift) {
+        hasExplicitRoster = true;
         if (rosterShift.shift_start) shiftStart = rosterShift.shift_start.slice(0, 5);
         if (rosterShift.shift_end) shiftEnd = rosterShift.shift_end.slice(0, 5);
         if (rosterShift.shift_label) shiftLabel = rosterShift.shift_label;
@@ -255,13 +261,14 @@ export async function approveMissedPunchRequest(
   } catch (e) {
     console.warn('Could not compute monthly mispunch occurrence rank:', e);
   }
-  const isOverGracePenalty = occurrenceRank >= 3;
+  const isOverGracePenalty = isMispunchPenaltyOccurrence(occurrenceRank);
   const approvedDbStatus = isOverGracePenalty ? 'Half-day' : 'Present';
   const policyTag = isOverGracePenalty
     ? `Missed #${occurrenceRank} (Half-Day Penalty)`
     : `Missed #${occurrenceRank} (Grace)`;
 
-  // 2. Determine exact applied/arrival time from request's createdAt timestamp
+  // 2. Determine exact applied timestamp from request's created_at (or current IST time when approving)
+  const currentIstTime = new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false });
   let appliedTimeStr: string;
   if (options?.checkInTime) {
     appliedTimeStr = options.checkInTime.length === 5 ? `${options.checkInTime}:00` : options.checkInTime;
@@ -279,44 +286,72 @@ export async function approveMissedPunchRequest(
         const d = new Date(reqData.created_at);
         appliedTimeStr = d.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false });
       } else {
-        appliedTimeStr = shiftStart.length === 5 ? `${shiftStart}:00` : shiftStart;
+        appliedTimeStr = currentIstTime;
       }
     } catch {
-      appliedTimeStr = shiftStart.length === 5 ? `${shiftStart}:00` : shiftStart;
+      appliedTimeStr = currentIstTime;
     }
   }
   if (appliedTimeStr.length === 5) appliedTimeStr = `${appliedTimeStr}:00`;
 
   if (punchType === 'out') {
-    // Punch-Out: Close the open session using scheduled shiftEnd (e.g. 18:00:00)
-    const finalOutTime = options?.correctionTime 
-      ? (options.correctionTime.length === 5 ? `${options.correctionTime}:00` : options.correctionTime)
-      : (shiftEnd.length === 5 ? `${shiftEnd}:00` : shiftEnd);
-
-    const { data: openSessions, error: fetchErr } = await supabase
+    const { data: dayRows, error: fetchErr } = await supabase
       .from(DB_TABLES.ATTENDANCE)
-      .select('id, check_in_time')
+      .select('id, check_in_time, check_out_time, session_number')
       .eq('employee_id', empId)
       .eq('date', missedDate)
-      .is('check_out_time', null);
+      .order('session_number', { ascending: true });
 
     if (fetchErr) throw fetchErr;
 
-    if (openSessions && openSessions.length > 0) {
-      for (const session of openSessions) {
+    const allRows = dayRows || [];
+    const anyCheckIn = allRows.find(r => r.check_in_time)?.check_in_time || null;
+    const targetSessions = allRows.filter(r => r.check_out_time === null);
+    const sessionsToUpdate = targetSessions.length > 0 ? targetSessions : allRows.slice(-1);
+
+    const resolveOutTime = (): string => {
+      if (options?.correctionTime) {
+        return options.correctionTime.length === 5 ? `${options.correctionTime}:00` : options.correctionTime;
+      }
+      // Use actual request / resolution IST timestamp (never fake general 18:00 or checkIn + 8h)
+      return appliedTimeStr || currentIstTime;
+    };
+
+    const sessionOutTime = resolveOutTime();
+
+    if (sessionsToUpdate.length > 0) {
+      for (const session of sessionsToUpdate) {
+        const effectiveIn = session.check_in_time || anyCheckIn;
+        const updatePayload: any = {
+          status: approvedDbStatus,
+          check_out_time: sessionOutTime,
+          punch_note: options?.adminNote || `Closed by Admin — Missed Punch-Out Approved at ${sessionOutTime} (${shiftLabel}) | ${policyTag}`
+        };
+        if (!session.check_in_time && effectiveIn) {
+          updatePayload.check_in_time = effectiveIn;
+        }
         const { error: updateErr } = await supabase
           .from(DB_TABLES.ATTENDANCE)
-          .update({
-            status: approvedDbStatus,
-            check_out_time: finalOutTime,
-            punch_note: options?.adminNote || `Closed by Admin — Missed Punch-Out Approved (${shiftLabel}) | ${policyTag}`
-          })
+          .update(updatePayload)
           .eq('id', session.id);
         if (updateErr) throw updateErr;
       }
+    } else {
+      const { error: insertErr } = await supabase
+        .from(DB_TABLES.ATTENDANCE)
+        .insert([{
+          employee_id: empId,
+          date: missedDate,
+          status: approvedDbStatus,
+          check_in_time: anyCheckIn,
+          check_out_time: sessionOutTime,
+          punch_note: options?.adminNote || `Closed by Admin — Missed Punch-Out Approved at ${sessionOutTime} (${shiftLabel}) | ${policyTag}`,
+          session_number: 1
+        }]);
+      if (insertErr) throw insertErr;
     }
   } else if (punchType === 'in') {
-    // Punch-In: Confirm attendance session
+    // Punch-In: Confirm attendance session preserving actual check-in/out times
     const { data: existingSessions, error: fetchErr } = await supabase
       .from(DB_TABLES.ATTENDANCE)
       .select('id, check_in_time, check_out_time')
@@ -327,7 +362,9 @@ export async function approveMissedPunchRequest(
 
     if (fetchErr) throw fetchErr;
 
-    const formattedShiftEnd = shiftEnd.length === 5 ? `${shiftEnd}:00` : shiftEnd;
+    const pastResolutionOut = options?.correctionTime
+      ? (options.correctionTime.length === 5 ? `${options.correctionTime}:00` : options.correctionTime)
+      : currentIstTime;
 
     if (existingSessions && existingSessions.length > 0) {
       const activeSession = existingSessions[0];
@@ -335,14 +372,12 @@ export async function approveMissedPunchRequest(
         status: approvedDbStatus,
         punch_note: options?.adminNote || `Missed Punch-In Approved by Admin (${shiftLabel}) | ${policyTag}`
       };
-      // Keep existing punch-in time if recorded when employee applied, else use derived appliedTimeStr
       if (!activeSession.check_in_time) {
         updatePayload.check_in_time = appliedTimeStr;
       }
-      // CRITICAL: If today, leave check_out_time null so their live duty timer continues!
-      // If a past date and check_out_time is null, close with scheduled shiftEnd
+      // If today, leave check_out_time null so live duty timer runs; if past date and unclosed, stamp resolution time
       if (!isToday && !activeSession.check_out_time) {
-        updatePayload.check_out_time = formattedShiftEnd;
+        updatePayload.check_out_time = pastResolutionOut;
       }
 
       const { error: updateErr } = await supabase
@@ -351,7 +386,6 @@ export async function approveMissedPunchRequest(
         .eq('id', activeSession.id);
       if (updateErr) throw updateErr;
     } else {
-      // No record yet (e.g. past date or offline application)
       const { error: insertErr } = await supabase
         .from(DB_TABLES.ATTENDANCE)
         .insert([{
@@ -359,7 +393,7 @@ export async function approveMissedPunchRequest(
           date: missedDate,
           status: approvedDbStatus,
           check_in_time: appliedTimeStr,
-          check_out_time: isToday ? null : formattedShiftEnd,
+          check_out_time: isToday ? null : pastResolutionOut,
           punch_note: options?.adminNote || `Missed Punch-In Approved by Admin (${shiftLabel}) | ${policyTag}`,
           session_number: 1
         }]);
@@ -411,16 +445,7 @@ export async function countPendingMissedPunches(): Promise<number> {
   return count ?? 0;
 }
 
-/**
- * Calculates penalty half-day cuts based on monthly approved missed punch count.
- * Rule:
- * - 1st & 2nd: Grace (0 cut)
- * - 3rd time onwards: 1 half-day cut for EVERY missed punch (3rd = 1 cut, 4th = 2 cuts, 5th = 3 cuts, etc., no buffer)
- */
-export function calculateMissedPunchPenaltyHalfDays(missedPunchCount: number): number {
-  if (missedPunchCount < 3) return 0;
-  return missedPunchCount - 2;
-}
+// Penalty calculation (calculateMissedPunchPenaltyHalfDays) is re-exported above from attendance-mispunch.ts using the 2-cycle policy.
 
 /** Fetch monthly approved missed punches for payroll deduction calculation */
 export async function getMonthlyApprovedMissedPunches(

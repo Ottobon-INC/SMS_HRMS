@@ -1,66 +1,110 @@
 import { supabase } from '../supabase-client';
 import { DB_TABLES } from '../../core/database.tables';
 import { LeaveRequest, LeaveType } from '../../types';
+import {
+  buildLeaveAnnouncementText,
+  buildLeaveNoticeTag,
+  GROUP_ALL_CHANNEL_NAME,
+  LEAVE_NOTICE_ATTACHMENT_TYPE,
+} from '../utils/leave-announcement';
+
+export interface LeaveApproverInfo {
+  id?: string;
+  name?: string;
+}
+
+const inFlightLeaveKeys = new Set<string>();
 
 export async function submitLeaveRequest(empId: string, leave: Omit<LeaveRequest, 'id'>): Promise<void> {
-  const from = new Date(leave.fromDate);
-  const to = new Date(leave.toDate);
-  const diffDays = Math.ceil((to.getTime() - from.getTime()) / (1000 * 3600 * 24)) + 1;
-  
-  if (['casual', 'sick', 'monthly', 'lop', 'weekoff'].includes(leave.type)) {
-    if (leave.type === 'weekoff' && diffDays > 2) {
-      throw new Error("Week off cannot be applied for more than 2 consecutive days.");
-    } else if (diffDays > 3) {
-      throw new Error("Continuous leave cannot exceed 3 days. Longer leaves must be approved separately or marked as Absent.");
-    }
-  } else if (leave.type === 'maternity' || leave.type === 'maternity_unpaid') {
-    if (diffDays > 90) {
-      throw new Error("Maternity leave cannot exceed 90 days.");
-    }
-  } else if (leave.type === 'paternity') {
-    if (diffDays > 7) {
-      throw new Error("Paternity leave can only be applied for up to 7 consecutive days at a time. After 7 days, you can re-apply for remaining days.");
-    }
+  const flightKey = `${empId}_${leave.fromDate}_${leave.toDate}`;
+  if (inFlightLeaveKeys.has(flightKey)) {
+    throw new Error('Leave request is already being submitted. Please wait.');
   }
-
-  // Anti-Spam & Overlap Check: Block duplicate submissions for the same dates
-  const { data: existingRequests, error: checkErr } = await supabase
-    .from(DB_TABLES.LEAVE_REQUESTS)
-    .select('id, from_date, to_date, status, leave_type')
-    .eq('employee_id', empId)
-    .in('status', ['Pending', 'Approved', 'pending', 'approved']);
-
-  if (checkErr) throw checkErr;
-
-  if (existingRequests && existingRequests.length > 0) {
-    const reqFrom = from.getTime();
-    const reqTo = to.getTime();
-
-    for (const ex of existingRequests) {
-      const exFrom = new Date(ex.from_date).getTime();
-      const exTo = new Date(ex.to_date).getTime();
-
-      // Overlap collision detected
-      if (reqFrom <= exTo && reqTo >= exFrom) {
-        throw new Error(
-          `You already have a leave request (${ex.status}) covering ${ex.from_date} to ${ex.to_date}. If you wish to re-apply, please cancel/delete your pending request first.`
-        );
+  inFlightLeaveKeys.add(flightKey);
+  try {
+    const from = new Date(leave.fromDate);
+    const to = new Date(leave.toDate);
+    const diffDays = Math.ceil((to.getTime() - from.getTime()) / (1000 * 3600 * 24)) + 1;
+    
+    if (['casual', 'sick', 'monthly', 'lop', 'weekoff'].includes(leave.type)) {
+      if (leave.type === 'weekoff' && diffDays > 2) {
+        throw new Error("Week off cannot be applied for more than 2 consecutive days.");
+      } else if (diffDays > 3) {
+        throw new Error("Continuous leave cannot exceed 3 days. Longer leaves must be approved separately or marked as Absent.");
+      }
+    } else if (leave.type === 'maternity' || leave.type === 'maternity_unpaid') {
+      if (diffDays > 90) {
+        throw new Error("Maternity leave cannot exceed 90 days.");
+      }
+    } else if (leave.type === 'paternity') {
+      if (diffDays > 7) {
+        throw new Error("Paternity leave can only be applied for up to 7 consecutive days at a time. After 7 days, you can re-apply for remaining days.");
       }
     }
+
+    // Anti-Spam & Overlap Check: Block duplicate submissions for the same dates
+    const { data: existingRequests, error: checkErr } = await supabase
+      .from(DB_TABLES.LEAVE_REQUESTS)
+      .select('id, from_date, to_date, status, leave_type')
+      .eq('employee_id', empId)
+      .in('status', ['Pending', 'Approved', 'pending', 'approved']);
+
+    if (checkErr) throw checkErr;
+
+    if (existingRequests && existingRequests.length > 0) {
+      const reqFrom = from.getTime();
+      const reqTo = to.getTime();
+
+      for (const ex of existingRequests) {
+        const exFrom = new Date(ex.from_date).getTime();
+        const exTo = new Date(ex.to_date).getTime();
+
+        // Overlap collision detected
+        if (reqFrom <= exTo && reqTo >= exFrom) {
+          throw new Error(
+            `You already have a leave request (${ex.status}) covering ${ex.from_date} to ${ex.to_date}. If you wish to re-apply, please cancel/delete your pending request first.`
+          );
+        }
+      }
+    }
+
+    const { data: insertedRow, error } = await supabase
+      .from(DB_TABLES.LEAVE_REQUESTS)
+      .insert([{
+        employee_id: empId,
+        leave_type: leave.type,
+        from_date: leave.fromDate,
+        to_date: leave.toDate,
+        reason: leave.reason,
+        status: 'Pending'
+      }])
+      .select('id')
+      .single();
+
+    if (error) throw error;
+
+    // Race-condition safety: if two requests slipped past SELECT concurrently, delete the newer duplicate row immediately
+    if (insertedRow?.id) {
+      const { data: postRows } = await supabase
+        .from(DB_TABLES.LEAVE_REQUESTS)
+        .select('id, from_date, to_date, status')
+        .eq('employee_id', empId)
+        .in('status', ['Pending', 'Approved', 'pending', 'approved'])
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true });
+
+      const overlappingPost = (postRows || []).filter(r => {
+        const rf = new Date(r.from_date).getTime();
+        const rt = new Date(r.to_date).getTime();
+        return from.getTime() <= rt && to.getTime() >= rf;
+      });
+      if (overlappingPost.length > 1 && overlappingPost[0].id !== insertedRow.id) {
+        await supabase.from(DB_TABLES.LEAVE_REQUESTS).delete().eq('id', insertedRow.id);
+      }
+    }
+  } finally {
+    inFlightLeaveKeys.delete(flightKey);
   }
-
-  const { error } = await supabase
-    .from(DB_TABLES.LEAVE_REQUESTS)
-    .insert([{
-      employee_id: empId,
-      leave_type: leave.type,
-      from_date: leave.fromDate,
-      to_date: leave.toDate,
-      reason: leave.reason,
-      status: 'Pending'
-    }]);
-
-  if (error) throw error;
 }
 
 /** Cancel / Delete a pending leave request so employee can re-apply */
@@ -79,7 +123,136 @@ export async function deleteLeaveRequest(requestId: string, empId?: string): Pro
   if (error) throw error;
 }
 
-export async function updateLeaveRequestStatus(requestId: string, status: 'Approved' | 'Rejected', adminNote?: string): Promise<void> {
+async function postLeaveApprovalToGroupChat(params: {
+  request: any;
+  adminNote?: string;
+  approver?: LeaveApproverInfo;
+}): Promise<void> {
+  try {
+    const { request, adminNote, approver } = params;
+    if (!request?.id || !request?.employee_id) return;
+
+    // 1. Resolve employee profile dynamically from database
+    const { data: empRow } = await supabase
+      .from(DB_TABLES.EMPLOYEES)
+      .select('id, name, designation')
+      .eq('id', request.employee_id)
+      .maybeSingle();
+
+    const employeeName = empRow?.name || request.employee_id;
+    const designation = empRow?.designation || null;
+
+    // 2. Resolve a valid sender_id (FK -> sms_hrms_employees.id) & approver name dynamically
+    let senderId = approver?.id?.trim() || '';
+    let approverName = approver?.name?.trim() || '';
+
+    if (senderId && !approverName) {
+      const { data: approverRow } = await supabase
+        .from(DB_TABLES.EMPLOYEES)
+        .select('id, name')
+        .eq('id', senderId)
+        .maybeSingle();
+      if (approverRow?.name) approverName = approverRow.name;
+    }
+
+    if (!senderId) {
+      const { data: adminRows } = await supabase
+        .from(DB_TABLES.EMPLOYEES)
+        .select('id, name')
+        .eq('role', 'admin')
+        .order('created_at', { ascending: true })
+        .limit(1);
+      const firstAdmin = adminRows?.[0];
+      if (firstAdmin?.id) {
+        senderId = firstAdmin.id;
+        if (!approverName) approverName = firstAdmin.name || firstAdmin.id;
+      } else {
+        senderId = request.employee_id;
+      }
+    }
+
+    // 3. Find or auto-create the Company Group channel (`group_all`)
+    const { data: existingChannels } = await supabase
+      .from(DB_TABLES.CHAT_CHANNELS)
+      .select('id')
+      .eq('name', GROUP_ALL_CHANNEL_NAME)
+      .eq('type', 'group')
+      .order('created_at', { ascending: true })
+      .limit(1);
+
+    let channelId = existingChannels?.[0]?.id as string | undefined;
+    if (!channelId) {
+      const { data: createdChannel } = await supabase
+        .from(DB_TABLES.CHAT_CHANNELS)
+        .insert([{ name: GROUP_ALL_CHANNEL_NAME, type: 'group' }])
+        .select('id')
+        .single();
+      channelId = createdChannel?.id;
+    }
+    if (!channelId) return;
+
+    // 4. DB-level idempotency check using unique leave request tag
+    const noticeTag = buildLeaveNoticeTag(request.id);
+    const { data: alreadyPosted } = await supabase
+      .from(DB_TABLES.CHAT_MESSAGES)
+      .select('id')
+      .eq('channel_id', channelId)
+      .eq('attachment_name', noticeTag)
+      .limit(1)
+      .maybeSingle();
+
+    if (alreadyPosted?.id) return;
+
+    const text = buildLeaveAnnouncementText({
+      employeeId: request.employee_id,
+      employeeName,
+      designation,
+      leaveType: request.leave_type,
+      fromDate: request.from_date,
+      toDate: request.to_date,
+      approverName: approverName || undefined,
+      adminNote,
+    });
+
+    const { data: insertedMsg, error: msgErr } = await supabase
+      .from(DB_TABLES.CHAT_MESSAGES)
+      .insert([{
+        channel_id: channelId,
+        sender_id: senderId,
+        text,
+        attachment_type: LEAVE_NOTICE_ATTACHMENT_TYPE,
+        attachment_name: noticeTag,
+      }])
+      .select('*')
+      .single();
+
+    if (msgErr) {
+      console.warn('Leave notice chat insert warning:', msgErr.message);
+      return;
+    }
+
+    // 5. Broadcast live to active Company Group subscribers cleanly
+    if (insertedMsg) {
+      const ch = supabase.channel(`chat_${channelId}`);
+      await ch.send({
+        type: 'broadcast',
+        event: 'new_message',
+        payload: insertedMsg,
+      });
+      await supabase.removeChannel(ch);
+    }
+  } catch (err) {
+    // Non-blocking: leave approval itself already succeeded
+    console.warn('Could not post leave approval announcement to group chat:', err);
+  }
+}
+
+export async function updateLeaveRequestStatus(
+  requestId: string,
+  status: 'Approved' | 'Rejected',
+  adminNote?: string,
+  approver?: LeaveApproverInfo
+): Promise<void> {
   const { data: request, error: fetchErr } = await supabase
     .from(DB_TABLES.LEAVE_REQUESTS)
     .select('*')
@@ -87,6 +260,10 @@ export async function updateLeaveRequestStatus(requestId: string, status: 'Appro
     .single();
 
   if (fetchErr) throw fetchErr;
+  // Prevent duplicate balance deductions if request was already decided
+  if (request && String(request.status || '').toLowerCase() !== 'pending') {
+    return;
+  }
 
   const { error } = await supabase
     .from(DB_TABLES.LEAVE_REQUESTS)
@@ -173,13 +350,15 @@ export async function updateLeaveRequestStatus(requestId: string, status: 'Appro
       const d = String(cur.getDate()).padStart(2, '0');
       const dateStr = `${y}-${m}-${d}`;
 
-      const { data: att } = await supabase
+      const { data: attList } = await supabase
         .from(DB_TABLES.ATTENDANCE)
         .select('id')
         .eq('employee_id', request.employee_id)
         .eq('date', dateStr)
-        .maybeSingle();
+        .order('session_number', { ascending: true })
+        .limit(1);
 
+      const att = attList?.[0];
       if (att) {
         await supabase
           .from(DB_TABLES.ATTENDANCE)
@@ -200,6 +379,9 @@ export async function updateLeaveRequestStatus(requestId: string, status: 'Appro
       }
       cur.setDate(cur.getDate() + 1);
     }
+
+    // Broadcast approved leave announcement to Company Group (`group_all`)
+    await postLeaveApprovalToGroupChat({ request, adminNote, approver });
   }
 }
 

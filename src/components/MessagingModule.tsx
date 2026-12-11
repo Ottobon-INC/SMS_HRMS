@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Send, User, Circle, Paperclip, FileText, X, Loader2, ArrowLeft, MoreVertical, Trash2, Image as ImageIcon } from 'lucide-react';
+import { Send, User, Circle, Paperclip, FileText, X, Loader2, ArrowLeft, MoreVertical, Trash2, Image as ImageIcon, CalendarDays } from 'lucide-react';
 import { useMessaging } from '../hooks/useMessaging';
 import { Settings, Plus, Check, CheckCheck } from 'lucide-react';
 import { Employee } from '../types';
 import { supabase } from '../lib/supabase-client';
 import { DB_TABLES } from '../core/database.tables';
+import { LEAVE_NOTICE_ATTACHMENT_TYPE, parseLeaveAnnouncementText } from '../lib/utils/leave-announcement';
 
 interface MessagingModuleProps {
   currentUser: Employee;
@@ -233,8 +234,8 @@ export function MessagingModule({ currentUser, employees }: MessagingModuleProps
                 <ArrowLeft className="w-5 h-5" />
               </button>
               
-              <div className={`w-10 h-10 rounded-full flex items-center justify-center text-white font-bold shrink-0 ${
-                selectedUser === 'group' ? 'bg-gradient-to-tr from-emerald-400 to-teal-500' : 'bg-slate-300 text-slate-600'
+              <div className={`w-10 h-10 rounded-full flex items-center justify-center font-bold shrink-0 ${
+                selectedUser && 'isGroup' in selectedUser ? 'bg-gradient-to-tr from-emerald-400 to-teal-500 text-white' : 'bg-slate-300 text-slate-600'
               }`}>
                 {selectedUser && 'isGroup' in selectedUser ? getInitials(selectedUser.name) : getInitials(selectedUser.name)}
               </div>
@@ -272,7 +273,66 @@ export function MessagingModule({ currentUser, employees }: MessagingModuleProps
                 visibleMessages.map((msg, index) => {
                   const isMe = msg.sender_id === currentUser.id;
                   const isDeleted = msg.deleted_for_everyone;
-                  
+                  const isLeaveNotice = msg.attachment_type === LEAVE_NOTICE_ATTACHMENT_TYPE && !isDeleted;
+                  const parsedNotice = isLeaveNotice ? parseLeaveAnnouncementText(msg.text) : null;
+
+                  if (isLeaveNotice) {
+                    return (
+                      <div key={msg.id || index} className="flex justify-center my-2">
+                        <div
+                          onContextMenu={(e) => handleContextMenu(e, msg.id, isMe)}
+                          className="w-full max-w-md bg-gradient-to-br from-teal-50 via-white to-emerald-50 border border-teal-200 rounded-2xl p-3.5 shadow-sm text-slate-800 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2 border-b border-teal-100 pb-2">
+                            <span className="inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-teal-800 bg-teal-100/80 px-2.5 py-0.5 rounded-full">
+                              <CalendarDays className="w-3.5 h-3.5 text-teal-700" />
+                              Leave Approved Notice
+                            </span>
+                            <span className="text-[10px] font-mono text-slate-400">
+                              {new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            </span>
+                          </div>
+
+                          {parsedNotice?.isLeaveNotice ? (
+                            <div className="space-y-1.5 text-xs">
+                              {parsedNotice.employeeLine && (
+                                <p className="font-extrabold text-slate-900 text-sm">
+                                  {parsedNotice.employeeLine}
+                                </p>
+                              )}
+                              <div className="flex flex-wrap items-center gap-2">
+                                {parsedNotice.leaveType && (
+                                  <span className="px-2 py-0.5 rounded-md bg-blue-50 text-blue-800 border border-blue-200 font-bold text-[11px]">
+                                    {parsedNotice.leaveType}
+                                  </span>
+                                )}
+                                {parsedNotice.datesLine && (
+                                  <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-900 border border-amber-200 font-mono font-bold text-[11px]">
+                                    {parsedNotice.datesLine}
+                                  </span>
+                                )}
+                              </div>
+                              {parsedNotice.approvedBy && (
+                                <p className="text-[11px] text-slate-500 font-medium">
+                                  Approved by: <span className="font-bold text-slate-700">{parsedNotice.approvedBy}</span>
+                                </p>
+                              )}
+                              {parsedNotice.note && (
+                                <p className="text-[11px] text-slate-600 bg-slate-50 px-2.5 py-1.5 rounded-lg border border-slate-100 italic">
+                                  Note: {parsedNotice.note}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <p className="text-xs whitespace-pre-wrap text-slate-700 leading-relaxed">
+                              {msg.text}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+
                   return (
                     <div 
                       key={msg.id || index} 

@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { Calendar, UserCheck, AlertCircle, ArrowLeft, Users, Check, Moon, HelpCircle, MapPin, Clock, FileWarning, CheckCircle, XCircle, Trash2, ShieldCheck, Save } from 'lucide-react';
+import { Calendar, UserCheck, AlertCircle, ArrowLeft, Users, Check, Moon, HelpCircle, MapPin, Clock, FileWarning, CheckCircle, XCircle, Trash2, ShieldCheck, Save, List, LayoutGrid } from 'lucide-react';
 import { Language, Employee, AttendanceStatus, MissedPunchRequest } from '../types';
 import { translations } from '../translations';
 import { generateMonthOptions, formatMonth, getIstDateStr } from '../lib/utils';
 import LocationPinTimeline from './LocationPinTimeline';
 import { resolveDayAttendance } from '../lib/utils/attendance-mispunch';
+import { computeWorkedHours } from '../shared/utils/date-format';
 
 interface AdminAttendanceProps {
   language: Language;
@@ -40,6 +41,8 @@ export default function AdminAttendance({
   const [selectedMonth, setSelectedMonth] = useState(monthOptions[0] || '2026-07');
   const [editTarget, setEditTarget] = useState<{ empId: string, date: string, status: AttendanceStatus | 'blank' } | null>(null);
   const [showInactive, setShowInactive] = useState(false);
+  const [viewMode, setViewMode] = useState<'matrix' | 'list'>('matrix');
+  const [listEmpId, setListEmpId] = useState<string>('ALL');
 
   // Full unrestricted Admin Modal Edit state
   const [draftStatus, setDraftStatus] = useState<AttendanceStatus>('present');
@@ -338,11 +341,51 @@ export default function AdminAttendance({
       </div>
 
       <div className="bg-white rounded-[32px] p-6 sm:p-8 border border-slate-100 shadow-sm space-y-6">
-        {/* 3. The Grand Matrix Roster */}
+        {/* 3. The Grand Matrix Roster / Detailed Attendance List */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <h3 className="text-base font-bold text-slate-800">
-            {localizedText.matrixHeader} ({selectedMonth})
-          </h3>
+          <div className="flex flex-wrap items-center gap-3">
+            <h3 className="text-base font-bold text-slate-800">
+              {viewMode === 'matrix'
+                ? `${localizedText.matrixHeader} (${selectedMonth})`
+                : `${language === 'te' ? 'రోజువారీ హాజరు జాబితా' : 'Attendance Daily List'} (${selectedMonth})`}
+            </h3>
+            <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+              <button
+                type="button"
+                onClick={() => setViewMode('matrix')}
+                className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                  viewMode === 'matrix' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-500 hover:text-slate-700'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span>Matrix</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('list')}
+                className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                  viewMode === 'list' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-500 hover:text-slate-700'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+                <span>Attendance List</span>
+              </button>
+            </div>
+            {viewMode === 'list' && (
+              <select
+                value={listEmpId}
+                onChange={(e) => setListEmpId(e.target.value)}
+                className="border border-slate-200 bg-slate-50 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-700 focus:outline-none cursor-pointer"
+              >
+                <option value="ALL">All Staff ({displayedEmployees.length})</option>
+                {displayedEmployees.map((emp) => (
+                  <option key={emp.id} value={emp.id}>
+                    {emp.name} ({emp.id})
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
           {inactiveCount > 0 && (
             <label className="flex items-center gap-2 text-xs font-semibold text-slate-600 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200 cursor-pointer hover:bg-slate-100 transition-colors w-fit">
               <input
@@ -356,7 +399,8 @@ export default function AdminAttendance({
           )}
         </div>
 
-        {/* Scrollable table container */}
+        {viewMode === 'matrix' ? (
+        /* Scrollable table container */
         <div className="overflow-x-auto border border-slate-100 rounded-2xl">
           <table className="w-full text-left border-collapse table-fixed min-w-[800px]">
             <thead>
@@ -418,6 +462,14 @@ export default function AdminAttendance({
                             A:{absentCount}
                           </span>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => { setListEmpId(emp.id); setViewMode('list'); }}
+                          className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-100 hover:bg-teal-50 text-slate-600 hover:text-teal-700 border border-slate-200 cursor-pointer"
+                          title="View chronological attendance list for this employee"
+                        >
+                          List
+                        </button>
                       </div>
                     </td>
 
@@ -458,6 +510,96 @@ export default function AdminAttendance({
             </tbody>
           </table>
         </div>
+        ) : (
+        /* Chronological Detailed Attendance List */
+        <div className="overflow-x-auto border border-slate-100 rounded-2xl">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-100 text-[10px] font-black uppercase tracking-wider text-slate-500">
+                <th className="p-3">Date</th>
+                <th className="p-3">Employee</th>
+                <th className="p-3">Shift / Window</th>
+                <th className="p-3">Punch In</th>
+                <th className="p-3">Punch Out</th>
+                <th className="p-3">Hours</th>
+                <th className="p-3">Details / Policy Note</th>
+                <th className="p-3">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {(() => {
+                const targetRows = matrixRows.filter((r) => listEmpId === 'ALL' || r.emp.id === listEmpId);
+                const flatEntries = targetRows.flatMap(({ emp, cells }) =>
+                  cells
+                    .filter((c) => c.resolved.status !== 'blank' || c.dayStr <= todayStr)
+                    .map((c) => ({ emp, ...c }))
+                );
+                if (flatEntries.length === 0) {
+                  return (
+                    <tr>
+                      <td colSpan={8} className="p-8 text-center text-slate-400">
+                        No attendance entries found for {selectedMonth}.
+                      </td>
+                    </tr>
+                  );
+                }
+                return flatEntries.map(({ emp, dayStr, resolved }) => {
+                  const assignedShift = (emp.shifts || []).find((s) => s.shiftDate === dayStr);
+                  const shiftText = assignedShift
+                    ? `${assignedShift.shiftLabel} (${assignedShift.shiftStart.slice(0, 5)}–${assignedShift.shiftEnd.slice(0, 5)})`
+                    : (resolved.mispunchDiagnostics?.shiftLabelDisplay || 'Open Window (06:00–10:30)');
+                  const worked = resolved.totalHours ?? computeWorkedHours(resolved.punchInTime, resolved.punchOutTime);
+                  const st = resolved.status;
+                  const badgeStyle = st === 'present'
+                    ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                    : st === 'absent'
+                      ? 'bg-rose-100 text-rose-800 border-rose-200'
+                      : st === 'leave'
+                        ? 'bg-blue-100 text-blue-800 border-blue-200'
+                        : st === 'half-day'
+                          ? 'bg-amber-100 text-amber-800 border-amber-200'
+                          : st === 'mispunch'
+                            ? 'bg-purple-100 text-purple-800 border-purple-200'
+                            : 'bg-slate-100 text-slate-700 border-slate-200';
+                  const detailNote = resolved.mispunchDiagnostics
+                    ? `#${resolved.mispunchDiagnostics.occurrenceNumber} of ${resolved.mispunchDiagnostics.monthlyTotal} (${resolved.mispunchDiagnostics.isOverGrace ? '0.5d Cut' : 'Grace'}): ${resolved.mispunchDiagnostics.causeTitle}`
+                    : resolved.leaveReq
+                      ? `Leave: ${resolved.leaveReq.type.toUpperCase()} (${resolved.leaveReq.reason || 'Approved'})`
+                      : resolved.combinedNote || (st === 'absent' ? 'No punch or approved leave' : 'Regular');
+
+                  return (
+                    <tr
+                      key={`${emp.id}-${dayStr}`}
+                      onClick={() => openDayModal(emp, dayStr, st)}
+                      className="hover:bg-teal-50/40 cursor-pointer transition-colors"
+                    >
+                      <td className="p-3 font-mono font-bold text-slate-700 whitespace-nowrap">{dayStr}</td>
+                      <td className="p-3 whitespace-nowrap">
+                        <span className="font-bold text-slate-800 block">{emp.name}</span>
+                        <span className="text-[10px] text-slate-400 font-mono">{emp.id}</span>
+                      </td>
+                      <td className="p-3 text-slate-600 whitespace-nowrap">{shiftText}</td>
+                      <td className="p-3 font-mono text-slate-700 whitespace-nowrap">{resolved.punchInTime || '—'}</td>
+                      <td className="p-3 font-mono text-slate-700 whitespace-nowrap">{resolved.punchOutTime || '—'}</td>
+                      <td className="p-3 font-mono text-slate-600 whitespace-nowrap">{worked !== null ? `${worked.toFixed(1)}h` : '—'}</td>
+                      <td className="p-3 text-slate-600 max-w-[280px]">
+                        <span className="line-clamp-2">{detailNote}</span>
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${badgeStyle} ${resolved.isMispunch && resolved.isHalfDayPenalty ? 'ring-1 ring-amber-400' : ''}`}>
+                          {resolved.isMispunch
+                            ? `Mispunch #${resolved.mispunchDiagnostics?.occurrenceNumber || ''}${resolved.isHalfDayPenalty ? ' (0.5d Cut)' : ' (Grace)'}`
+                            : st.toUpperCase()}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                });
+              })()}
+            </tbody>
+          </table>
+        </div>
+        )}
 
         {/* Color Legend */}
         <div className="pt-4 border-t border-slate-50">
@@ -505,7 +647,7 @@ export default function AdminAttendance({
         const assignedShift = (emp.shifts || []).find(s => s.shiftDate === editTarget.date);
         const shiftDisplay = assignedShift
           ? `${assignedShift.shiftLabel || 'Shift'}: ${assignedShift.shiftStart} - ${assignedShift.shiftEnd}`
-          : 'Standard Duty Roster';
+          : (resolvedDay.mispunchDiagnostics?.shiftLabelDisplay || 'Open Window (06:00–10:30)');
 
         const punchInTime = resolvedDay.punchInTime;
         const punchOutTime = resolvedDay.punchOutTime;
@@ -620,10 +762,10 @@ export default function AdminAttendance({
                       )}
 
                       <p className="text-[11px] leading-relaxed font-medium">
-                        <strong>Company Policy Rule:</strong> 1st &amp; 2nd mispunches in a month are <strong>Grace (₹0 cut, Full Present)</strong>; from the <strong>3rd mispunch onwards</strong>, every occurrence incurs a <strong>0.5-Day (Half-Day) deduction</strong>.
+                        <strong>2-Cycle Mispunch Policy:</strong> Cycle 1 (#1 &amp; #2) = <strong>Grace</strong>, #3 = <strong>0.5-Day Cut</strong>; Cycle 2 (#4 &amp; #5) = <strong>Grace</strong>; from <strong>#6 onwards</strong> every occurrence incurs a <strong>0.5-Day (Half-Day) deduction</strong>.
                         {resolvedDay.isHalfDayPenalty
-                          ? ` This was occurrence #${occNum} (or marked Half-Day), so 0.5-Day Present + 0.5-Day Cut applies.`
-                          : ` This was occurrence #${occNum} (within Grace limit), so full Present is retained.`}
+                          ? ` This was occurrence #${occNum}, so 0.5-Day Present + 0.5-Day Cut applies.`
+                          : ` This was occurrence #${occNum} (Grace applied), so full Present (₹0 cut) is retained.`}
                       </p>
 
                       {resolvedDay.missedRequests.length > 0 && (

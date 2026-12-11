@@ -6,8 +6,8 @@ import { translations } from '../translations';
 interface AdminLeaveApprovalsProps {
   language: Language;
   employees: Employee[];
-  onApproveLeave: (empId: string, reqId: string, note?: string) => void;
-  onRejectLeave: (empId: string, reqId: string, note?: string) => void;
+  onApproveLeave: (empId: string, reqId: string, note?: string) => void | Promise<void>;
+  onRejectLeave: (empId: string, reqId: string, note?: string) => void | Promise<void>;
 }
 
 export default function AdminLeaveApprovals({
@@ -20,6 +20,21 @@ export default function AdminLeaveApprovals({
 
   // Optional notes per request ID
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
+  const [processingId, setProcessingId] = useState<string | null>(null);
+
+  const handleDecision = async (action: 'approve' | 'reject', empId: string, reqId: string, noteText: string) => {
+    if (processingId === reqId) return;
+    setProcessingId(reqId);
+    try {
+      if (action === 'approve') {
+        await onApproveLeave(empId, reqId, noteText);
+      } else {
+        await onRejectLeave(empId, reqId, noteText);
+      }
+    } finally {
+      setProcessingId(null);
+    }
+  };
 
   // Compile leave requests across all employees
   const pendingRequests: { emp: Employee; req: LeaveRequest }[] = [];
@@ -284,18 +299,19 @@ export default function AdminLeaveApprovals({
                   {/* Approve / Reject buttons */}
                   <div className="flex flex-row lg:flex-col justify-end gap-3 lg:w-44 shrink-0 pt-4 lg:pt-0 border-t lg:border-t-0 lg:border-l border-slate-200/60 lg:pl-6">
                     <button
-                      onClick={() => onApproveLeave(emp.id, req.id, noteText)}
-                      disabled={emp.status === 'inactive'}
+                      onClick={() => handleDecision('approve', emp.id, req.id, noteText)}
+                      disabled={emp.status === 'inactive' || processingId === req.id}
                       title={emp.status === 'inactive' ? 'Cannot approve leave for deactivated staff' : undefined}
                       className="flex-1 lg:flex-none flex items-center justify-center gap-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-40 disabled:cursor-not-allowed text-white px-4 py-3 rounded-xl text-xs font-bold transition-all uppercase cursor-pointer shadow-md shadow-teal-600/10 active:scale-95"
                     >
                       <Check className="w-4 h-4" />
-                      <span>{language === 'te' ? 'ఆమోదించు' : 'Approve'}</span>
+                      <span>{processingId === req.id ? '...' : (language === 'te' ? 'ఆమోదించు' : 'Approve')}</span>
                     </button>
                     
                     <button
-                      onClick={() => onRejectLeave(emp.id, req.id, noteText)}
-                      className="flex-1 lg:flex-none flex items-center justify-center gap-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 px-4 py-3 rounded-xl text-xs font-bold transition-all uppercase cursor-pointer active:scale-95"
+                      onClick={() => handleDecision('reject', emp.id, req.id, noteText)}
+                      disabled={processingId === req.id}
+                      className="flex-1 lg:flex-none flex items-center justify-center gap-2 bg-rose-50 hover:bg-rose-100 disabled:opacity-40 disabled:cursor-not-allowed text-rose-700 border border-rose-200 px-4 py-3 rounded-xl text-xs font-bold transition-all uppercase cursor-pointer active:scale-95"
                     >
                       <X className="w-4 h-4" />
                       <span>{language === 'te' ? 'తిరస్కరించు' : 'Reject'}</span>

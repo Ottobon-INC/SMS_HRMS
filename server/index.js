@@ -830,19 +830,13 @@ app.post(['/api/hrms/attendance/auto-expire-missed', '/hrms/attendance/auto-expi
 
         const thisMissedNumber = priorUniqueDates.size + 1;
 
-        // Policy Rule: 1st & 2nd are grace (₹0 / Present). From 3rd time onwards, every single missed punch is Half-Day cut!
-        const isHalfDayCut = thisMissedNumber >= 3;
+        // 2-Cycle Policy Rule: #1 & #2 Grace -> #3 Half-Day Cut -> #4 & #5 Grace -> #6+ Half-Day Cut
+        const isHalfDayCut = thisMissedNumber === 3 || thisMissedNumber >= 6;
         const newStatus = isHalfDayCut ? 'Half-day' : (session.status || 'Present');
-        const autoNote = `Auto Punch-Out (24-hr cycle elapsed) - Missed #${thisMissedNumber}${isHalfDayCut ? ' (Half-Day deduction)' : ' (Grace)'}`;
+        // Record the actual IST timestamp when Auto Punch-Out occurred
+        const autoOutTime = new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false });
+        const autoNote = `Auto Punch-Out (at ${autoOutTime} IST on ${todayStr}) - Missed #${thisMissedNumber}${isHalfDayCut ? ' (Half-Day deduction)' : ' (Grace)'}`;
         const finalNote = session.punch_note ? `${session.punch_note} | ${autoNote}` : autoNote;
-
-        // Calculate 8-hour shift completion from punch-in time if available
-        let autoOutTime = '18:00:00';
-        if (session.check_in_time) {
-          const [inH, inM, inS] = session.check_in_time.split(':').map(Number);
-          const endH = ((Number.isFinite(inH) ? inH : 9) + 8) % 24;
-          autoOutTime = `${String(endH).padStart(2, '0')}:${String(inM || 0).padStart(2, '0')}:${String(inS || 0).padStart(2, '0')}`;
-        }
 
         await supabase
           .from('sms_hrms_attendance')

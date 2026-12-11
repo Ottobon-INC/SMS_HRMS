@@ -76,8 +76,12 @@ export default function CheckInModule({
     if (!missedPunchDate) return;
     setIsSubmittingRequest(true);
     try {
-      await submitMissedPunchRequest(employeeId, missedPunchDate, missedPunchType, missedPunchReason);
-      if (missedPunchType === 'in') {
+      const todayIstStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+      const shouldStartTodaySession = missedPunchType === 'in' && missedPunchDate === todayIstStr;
+      await submitMissedPunchRequest(employeeId, missedPunchDate, missedPunchType, missedPunchReason, {
+        deferCheckInToCaller: shouldStartTodaySession
+      });
+      if (shouldStartTodaySession) {
         await onToggleCheckIn(undefined, 'in_office', `[Missed Punch-In: ${missedPunchReason}]`);
       }
       setRequestSubmitted(true);

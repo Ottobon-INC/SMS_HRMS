@@ -130,6 +130,18 @@ export function useMessaging(channelId: string | null, userId: string | null) {
         }
       )
       .on(
+        'broadcast',
+        { event: 'new_message' },
+        (envelope: any) => {
+          const newMessage = (envelope?.payload || envelope) as ChatMessage;
+          if (!newMessage?.id || newMessage.channel_id !== channelId) return;
+          setMessages((prev) => {
+            if (prev.some((m) => m.id === newMessage.id)) return prev;
+            return [...prev, newMessage];
+          });
+        }
+      )
+      .on(
         'postgres_changes',
         { event: 'INSERT', schema: DB_SCHEMA, table: DB_TABLES.MESSAGE_READS, filter: `channel_id=eq.${channelId}` },
         (payload) => {

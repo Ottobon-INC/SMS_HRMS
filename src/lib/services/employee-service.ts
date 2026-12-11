@@ -2,6 +2,7 @@ import { supabase } from '../supabase-client';
 import { DB_TABLES } from '../../core/database.tables';
 import { Employee, LeaveBalance, LeaveType, LeaveStatus, AttendanceRecord, AttendanceStatus, CheckInLog, Payslip, MonthlyLeaveQuota } from '../../types';
 import { computeWorkedHours, getIstDateStr } from '../../shared/utils/date-format';
+import { hasMispunchMarker } from '../utils/attendance-mispunch';
 
 export async function fetchAllEmployeesData(): Promise<Employee[]> {
   let emps: any[] = [];
@@ -116,18 +117,19 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
   const currentMonth = new Date().toISOString().substring(0, 7);
 
   return emps.map(emp => {
-    // Determine 1-year tenure eligibility
-    const joinDate = emp.joining_date ? new Date(emp.joining_date) : null;
-    const now = new Date();
+    // Determine 1-year tenure eligibility & current IST month
+    const todayIst = getIstDateStr();
+    const currentMonthPrefix = todayIst.slice(0, 7);
+    const joinDate = emp.joining_date ? new Date(emp.joining_date + 'T00:00:00') : null;
+    const nowIstDate = new Date(todayIst + 'T00:00:00');
     let hasOneYearTenure = false;
     if (joinDate && !isNaN(joinDate.getTime())) {
       const oneYearAfterJoin = new Date(joinDate);
       oneYearAfterJoin.setFullYear(oneYearAfterJoin.getFullYear() + 1);
-      hasOneYearTenure = now >= oneYearAfterJoin;
+      hasOneYearTenure = nowIstDate >= oneYearAfterJoin;
     }
 
-    // Tally approved leaves for current month and cumulative parental leaves
-    const currentMonthPrefix = now.toISOString().substring(0, 7);
+    // Tally approved leaves by exact calendar days inside the current month (splitting cross-month leaves cleanly)
     let currentMonthSickTaken = 0;
     let currentMonthCasualTaken = 0;
     let currentMonthLopTaken = 0;
@@ -139,20 +141,38 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
     leavesList
       .filter(l => l.employee_id === emp.id && (l.status || '').toLowerCase() === 'approved')
       .forEach(l => {
-        const from = new Date(l.from_date);
-        const to = new Date(l.to_date);
-        const diffDays = Math.ceil((to.getTime() - from.getTime()) / (1000 * 3600 * 24)) + 1;
-        const type = (l.leave_type || '').toLowerCase();
+        if (!l.from_date || !l.to_date) return;
+        const [sy, sm, sd] = String(l.from_date).split('-').map(Number);
+        const [ey, em, ed] = String(l.to_date).split('-').map(Number);
+        const cur = new Date(sy, (sm || 1) - 1, sd || 1);
+        const end = new Date(ey, (em || 1) - 1, ed || 1);
+        if (isNaN(cur.getTime()) || isNaN(end.getTime()) || cur > end) return;
 
-        if (l.from_date && l.from_date.startsWith(currentMonthPrefix)) {
-          if (type === 'sick') currentMonthSickTaken += diffDays;
-          else if (type === 'casual' || type === 'monthly') currentMonthCasualTaken += diffDays;
-          else if (type === 'lop') currentMonthLopTaken += diffDays;
-          else if (type === 'weekoff') currentMonthWeekoffTaken += diffDays;
+        let totalDays = 0;
+        let currentMonthDays = 0;
+        let guard = 0;
+        while (cur <= end && guard < 400) {
+          const y = cur.getFullYear();
+          const mStr = String(cur.getMonth() + 1).padStart(2, '0');
+          const dStr = `${y}-${mStr}-${String(cur.getDate()).padStart(2, '0')}`;
+          totalDays += 1;
+          if (dStr.startsWith(currentMonthPrefix)) {
+            currentMonthDays += 1;
+          }
+          cur.setDate(cur.getDate() + 1);
+          guard += 1;
         }
-        if (type === 'maternity') totalMaternityPaidTaken += diffDays;
-        if (type === 'maternity_unpaid') totalMaternityUnpaidTaken += diffDays;
-        if (type === 'paternity') totalPaternityTaken += diffDays;
+
+        const type = (l.leave_type || '').toLowerCase();
+        if (currentMonthDays > 0) {
+          if (type === 'sick') currentMonthSickTaken += currentMonthDays;
+          else if (type === 'casual' || type === 'monthly') currentMonthCasualTaken += currentMonthDays;
+          else if (type === 'lop') currentMonthLopTaken += currentMonthDays;
+          else if (type === 'weekoff') currentMonthWeekoffTaken += currentMonthDays;
+        }
+        if (type === 'maternity') totalMaternityPaidTaken += totalDays;
+        if (type === 'maternity_unpaid') totalMaternityUnpaidTaken += totalDays;
+        if (type === 'paternity') totalPaternityTaken += totalDays;
       });
 
     // Map leave balances (1 CL and 1 SL per month only after 1 year of tenure, Week Off: 3 for women, 2 for men)
@@ -191,7 +211,7 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
         toDate: l.to_date,
         reason: l.reason,
         status: (l.status as string).toLowerCase() as LeaveStatus,
-        submittedAt: l.submitted_at || l.from_date
+        submittedAt: l.created_at || l.submitted_at || l.from_date
       }));
 
     // Map attendance records and check-in logs
@@ -199,8 +219,8 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
     const attendanceRecords: AttendanceRecord[] = empAtt.map(a => {
       const isOverride = Boolean(a.is_admin_override);
       let recStatus = (a.status || 'present').toLowerCase() as AttendanceStatus;
-      // If NOT an Admin manual override and employee completed >= 7.8 hrs (including overnight shifts), guarantee PRESENT!
-      if (!isOverride) {
+      // If NOT an Admin manual override and NOT a mispunch/auto-punchout row, promote >= 7.8 hrs to Present
+      if (!isOverride && !hasMispunchMarker(a.punch_note) && recStatus !== 'mispunch') {
         const hrs = computeWorkedHours(a.check_in_time, a.check_out_time);
         if (hrs !== null && hrs >= 7.8) {
           recStatus = 'present';

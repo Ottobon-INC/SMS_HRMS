@@ -9,13 +9,29 @@ import type {
 import { computeWorkedHours } from '../../shared/utils/date-format';
 
 export interface MispunchDiagnostics {
-  occurrenceNumber: number; // 1-based rank in month (e.g. #1, #2, #3...)
+  occurrenceNumber: number; // 1-based rank in month (#1, #2, #3...)
   monthlyTotal: number;     // total mispunch days in this YYYY-MM
-  isGrace: boolean;         // #1 or #2 -> Grace (₹0 deduction)
-  isOverGrace: boolean;     // #3+ -> Half-day penalty unless overridden
+  isGrace: boolean;         // #1, #2, #4, #5 -> Grace (₹0 deduction)
+  isOverGrace: boolean;     // #3 and #6+ -> 0.5-Day Half-Day deduction
   causeTitle: string;       // Short clear reason title
   causeDetail: string;      // Exact explanation of WHY it triggered
   timingComparison: string; // Shift start/end vs actual punch-in/out comparison
+  shiftLabelDisplay: string; // Human-readable shift or snapped unassigned slot label
+}
+
+/**
+ * 2-Cycle Monthly Mispunch Policy:
+ * - Cycle 1: #1 Grace, #2 Grace, #3 Half-Day Cut (0.5d)
+ * - Cycle 2: #4 Grace, #5 Grace, #6 onwards Half-Day Cut (0.5d per occurrence)
+ */
+export function isMispunchPenaltyOccurrence(occurrenceNumber: number): boolean {
+  return occurrenceNumber === 3 || occurrenceNumber >= 6;
+}
+
+export function calculateMissedPunchPenaltyHalfDays(missedPunchCount: number): number {
+  if (missedPunchCount < 3) return 0;
+  if (missedPunchCount <= 5) return 1; // Only #3 cuts 0.5d; #4 & #5 are Cycle 2 grace
+  return 1 + (missedPunchCount - 5); // #6+ cut 0.5d each
 }
 
 export interface ResolvedDayAttendance {
@@ -157,6 +173,50 @@ function toMins(hhmm?: string | null): number | null {
   return parts[0] * 60 + parts[1];
 }
 
+function resolveEffectiveShiftForDay(
+  assignedShift: { shiftLabel?: string; shiftStart?: string; shiftEnd?: string } | undefined,
+  punchInTime: string | null
+): { shiftLabel: string; shiftStart: string; shiftEnd: string; isUnassignedWindow: boolean } {
+  if (assignedShift && assignedShift.shiftStart) {
+    return {
+      shiftLabel: assignedShift.shiftLabel || 'Assigned Shift',
+      shiftStart: assignedShift.shiftStart.slice(0, 5),
+      shiftEnd: (assignedShift.shiftEnd || '17:00').slice(0, 5),
+      isUnassignedWindow: false
+    };
+  }
+
+  // Unassigned Day: use the open 06:00–10:30 snapped slot if punched in within open morning window
+  const inMins = toMins(punchInTime);
+  if (inMins !== null) {
+    if (inMins >= 6 * 60 && inMins <= 10 * 60 + 30) {
+      const slotHour = Math.min(10, Math.max(6, Math.ceil((inMins - 30) / 60)));
+      const endHour = (slotHour + 8) % 24;
+      const startStr = `${String(slotHour).padStart(2, '0')}:00`;
+      const endStr = `${String(endHour).padStart(2, '0')}:00`;
+      return {
+        shiftLabel: `Open Window Slot (${startStr}–${endStr})`,
+        shiftStart: startStr,
+        shiftEnd: endStr,
+        isUnassignedWindow: true
+      };
+    }
+    if (inMins >= 12 * 60 + 30 && inMins <= 13 * 60 + 30) {
+      return { shiftLabel: 'Open Window Slot (13:00–21:00)', shiftStart: '13:00', shiftEnd: '21:00', isUnassignedWindow: true };
+    }
+    if (inMins >= 19 * 60 + 30 && inMins <= 20 * 60 + 30) {
+      return { shiftLabel: 'Open Window Slot (20:00–04:00)', shiftStart: '20:00', shiftEnd: '04:00', isUnassignedWindow: true };
+    }
+  }
+
+  return {
+    shiftLabel: 'Open Window (06:00–10:30)',
+    shiftStart: '09:00',
+    shiftEnd: '17:00',
+    isUnassignedWindow: true
+  };
+}
+
 function buildMispunchDiagnostics(
   emp: Employee,
   dayStr: string,
@@ -172,13 +232,11 @@ function buildMispunchDiagnostics(
   const idx = allMonthDates.indexOf(dayStr);
   const occurrenceNumber = idx >= 0 ? idx + 1 : 1;
   const monthlyTotal = Math.max(allMonthDates.length, occurrenceNumber);
-  const isGrace = occurrenceNumber <= 2;
-  const isOverGrace = occurrenceNumber >= 3;
+  const isOverGrace = isMispunchPenaltyOccurrence(occurrenceNumber);
+  const isGrace = !isOverGrace;
 
   const assignedShift = (emp.shifts || []).find(s => s.shiftDate === dayStr);
-  const shiftLabel = assignedShift?.shiftLabel || 'Standard Duty Roster';
-  const shiftStart = (assignedShift?.shiftStart || '09:00').slice(0, 5);
-  const shiftEnd = (assignedShift?.shiftEnd || '17:00').slice(0, 5);
+  const { shiftLabel, shiftStart, shiftEnd, isUnassignedWindow } = resolveEffectiveShiftForDay(assignedShift, punchInTime);
 
   const lowerNote = combinedNote.toLowerCase();
   const inRequest = missedRequests.find(m => m.punchType === 'in');
@@ -188,15 +246,24 @@ function buildMispunchDiagnostics(
   const shiftStartMins = toMins(shiftStart);
   let arrivalDiffText = '';
   if (inMins !== null && shiftStartMins !== null) {
-    const diff = inMins - shiftStartMins;
-    if (diff > 30) {
-      arrivalDiffText = `${diff} mins late (past 30-min buffer after ${shiftStart})`;
-    } else if (diff > 0) {
-      arrivalDiffText = `${diff} mins after ${shiftStart} shift start`;
-    } else if (diff < 0) {
-      arrivalDiffText = `${Math.abs(diff)} mins before ${shiftStart} shift start`;
+    if (isUnassignedWindow && inMins >= 6 * 60 && inMins <= 10 * 60 + 30) {
+      const diff = inMins - shiftStartMins;
+      arrivalDiffText = diff >= 0
+        ? `within 06:00–10:30 open window (${shiftStart} slot)`
+        : `${Math.abs(diff)} mins before ${shiftStart} slot`;
+    } else if (isUnassignedWindow) {
+      arrivalDiffText = `outside 06:00–10:30 open window`;
     } else {
-      arrivalDiffText = `on time for ${shiftStart}`;
+      const diff = inMins - shiftStartMins;
+      if (diff > 30) {
+        arrivalDiffText = `${diff} mins late (past 30-min buffer after ${shiftStart})`;
+      } else if (diff > 0) {
+        arrivalDiffText = `${diff} mins after ${shiftStart} shift start`;
+      } else if (diff < 0) {
+        arrivalDiffText = `${Math.abs(diff)} mins before ${shiftStart} shift start`;
+      } else {
+        arrivalDiffText = `on time for ${shiftStart}`;
+      }
     }
   }
 
@@ -209,30 +276,29 @@ function buildMispunchDiagnostics(
   if (inRequest && (outRequest || isAutoPunchOut)) {
     causeTitle = 'Missed Punch-In & Auto-Closed Punch-Out';
     causeDetail =
-      `Employee missed the direct Punch-In window for ${shiftLabel} (${shiftStart}–${shiftEnd}) and applied for Missed Punch-In` +
-      `${inRequest.reason ? ` ("${inRequest.reason}")` : ''}. Additionally, no manual Punch-Out was recorded before cycle close (${punchOutTime || 'auto-closed'}).`;
+      `Employee missed the direct Punch-In window for ${shiftLabel}${inRequest.reason ? ` ("${inRequest.reason}")` : ''} and did not record a manual Punch-Out before cycle close (${punchOutTime ? `auto-closed at ${punchOutTime}` : 'auto-closed'}).`;
   } else if (isExpiredReq) {
     const req = missedRequests.find(m => (m.adminNote || '').toLowerCase().includes('auto-expired')) || missedRequests[0];
     causeTitle = req?.punchType === 'in' ? 'Missed Punch-In Request Auto-Expired (24h Passed)' : 'Missed Punch-Out Request Auto-Expired (24h Passed)';
     causeDetail =
       `Employee submitted a Missed ${req?.punchType === 'in' ? 'Punch-In' : 'Punch-Out'} request` +
-      `${req?.reason ? ` ("${req.reason}")` : ''}, which was not resolved within 24 hours and automatically closed as a Half-Day deduction.`;
+      `${req?.reason ? ` ("${req.reason}")` : ''}, which was not resolved within 24 hours and auto-closed under the 2-cycle mispunch policy.`;
   } else if (isAutoPunchOut && punchInTime && !inRequest) {
-    causeTitle = 'Forgot to Punch Out (System Auto-Closed Shift)';
+    causeTitle = 'Forgot to Punch Out (Auto Punch-Out)';
     causeDetail =
       `Employee punched IN at ${punchInTime}${arrivalDiffText ? ` (${arrivalDiffText})` : ''}, ` +
-      `but did NOT punch OUT before end of shift / 24-hour reset (no Check-Out photo or GPS). System auto-closed the session at ${punchOutTime || '18:00:00'}.`;
+      `but missed manual Punch-Out (no selfie/GPS out-punch). Auto Punch-Out recorded at ${punchOutTime || 'system close time'}.`;
   } else if (inRequest) {
     const reqStatusLabel = inRequest.status.toUpperCase();
     causeTitle = `Missed Punch-In (${inRequest.status === 'approved' ? 'Admin Approved' : inRequest.status === 'pending' ? 'Pending Review' : 'Auto-Resolved'})`;
     causeDetail =
-      `Direct Punch-In window closed before employee checked in${arrivalDiffText ? ` (${arrivalDiffText})` : ''}. ` +
-      `Employee submitted a Missed Punch-In request${inRequest.reason ? ` — Stated Reason: "${inRequest.reason}"` : ''} (Status: ${reqStatusLabel}${inRequest.resolvedBy ? ` by ${inRequest.resolvedBy}` : ''}).`;
+      `Employee missed direct Punch-In${arrivalDiffText ? ` (${arrivalDiffText})` : ''} and submitted a Missed Punch-In request` +
+      `${inRequest.reason ? ` — "${inRequest.reason}"` : ''} (Status: ${reqStatusLabel}${inRequest.resolvedBy ? ` by ${inRequest.resolvedBy}` : ''}).`;
   } else if (outRequest) {
     causeTitle = `Missed Punch-Out (${outRequest.status === 'approved' ? 'Admin Approved' : outRequest.status === 'pending' ? 'Pending Review' : 'Auto-Resolved'})`;
-    causeDetail =
-      `Employee punched in${punchInTime ? ` at ${punchInTime}` : ''} but missed punching out. ` +
-      `Submitted Missed Punch-Out request${outRequest.reason ? ` ("${outRequest.reason}")` : ''} — Status: ${outRequest.status.toUpperCase()}${outRequest.resolvedBy ? ` by ${outRequest.resolvedBy}` : ''}.`;
+    causeDetail = punchInTime
+      ? `Employee punched in at ${punchInTime} but missed punching out. Submitted Missed Punch-Out request${outRequest.reason ? ` ("${outRequest.reason}")` : ''} — Status: ${outRequest.status.toUpperCase()}${outRequest.resolvedBy ? ` by ${outRequest.resolvedBy}` : ''}.`
+      : `Employee submitted Missed Punch-Out request${outRequest.reason ? ` ("${outRequest.reason}")` : ''}, but no Punch-In timestamp was recorded on this date (use Edit Entry below to set actual Punch-In / Out times).`;
   } else if (isAutoPunchOut && !punchInTime) {
     causeTitle = 'Auto-Closed Unpunched / Missing Check-In Session';
     causeDetail =
@@ -247,16 +313,22 @@ function buildMispunchDiagnostics(
     causeDetail = combinedNote || 'Mispunch flag detected on attendance record.';
   }
 
+  const inVerification = !punchInTime
+    ? 'None (Missed Punch-In)'
+    : inRequest && !log?.photoUrl && !log?.checkInLocation
+      ? `${punchInTime} (General / Approved Time — No Selfie)`
+      : `${punchInTime}${arrivalDiffText ? ` (${arrivalDiffText})` : ''}`;
+
   const outVerification = !punchOutTime
     ? 'Not Punched Out'
-    : isAutoPunchOut || (!log?.checkOutPhotoUrl && !log?.checkOutLocation)
-      ? `${punchOutTime} (System/Admin closed — no selfie/GPS)`
-      : `${punchOutTime} (Verified Punch-Out)`;
+    : isAutoPunchOut
+      ? `${punchOutTime} (Auto Punch-Out Timestamp)`
+      : outRequest || (inRequest && !log?.checkOutPhotoUrl && !log?.checkOutLocation)
+        ? `${punchOutTime} (Missed Request / Approved Timestamp)`
+        : `${punchOutTime} (Verified Punch-Out)`;
 
   const timingComparison =
-    `Shift (${shiftLabel}): ${shiftStart}–${shiftEnd} • ` +
-    `In: ${punchInTime || 'None'}${arrivalDiffText ? ` (${arrivalDiffText})` : ''} • ` +
-    `Out: ${outVerification}`;
+    `${shiftLabel}: ${shiftStart}–${shiftEnd} • In: ${inVerification} • Out: ${outVerification}`;
 
   return {
     occurrenceNumber,
@@ -265,7 +337,8 @@ function buildMispunchDiagnostics(
     isOverGrace,
     causeTitle,
     causeDetail,
-    timingComparison
+    timingComparison,
+    shiftLabelDisplay: shiftLabel
   };
 }
 
@@ -306,8 +379,18 @@ export function resolveDayAttendance(
     logs.find(l => Boolean(l.checkInTime)) ||
     logs[logs.length - 1];
 
-  const punchInTime = rec?.checkInTime || log?.checkInTime || null;
-  const punchOutTime = rec?.checkOutTime || log?.checkOutTime || null;
+  const punchInTime =
+    rec?.checkInTime ||
+    recs.find(r => Boolean(r.checkInTime))?.checkInTime ||
+    log?.checkInTime ||
+    logs.find(l => Boolean(l.checkInTime))?.checkInTime ||
+    null;
+  const punchOutTime =
+    rec?.checkOutTime ||
+    recs.find(r => Boolean(r.checkOutTime))?.checkOutTime ||
+    log?.checkOutTime ||
+    logs.find(l => Boolean(l.checkOutTime))?.checkOutTime ||
+    null;
   const totalHours = computeWorkedHours(punchInTime, punchOutTime) ?? log?.totalHours ?? null;
 
   const noteSet = new Set<string>();
@@ -386,21 +469,18 @@ export function resolveDayAttendance(
     totalHours !== null &&
     totalHours >= 7.8 &&
     !leaveReq &&
-    !hasPenaltyMarker &&
-    !(isMispunch && diagnostics?.isOverGrace)
+    !isMispunch &&
+    !hasPenaltyMarker
   );
 
-  // Policy: 1st & 2nd mispunches are Grace (Present), 3rd+ mispunches incur 0.5-Day Half-Day deduction!
-  const isHalfDayPenalty =
-    !isLeave &&
-    !isWeekoff &&
-    !isAbsentExplicit &&
-    (
-      recStatus === 'half-day' ||
-      hasPenaltyMarker ||
-      (isMispunch && Boolean(diagnostics?.isOverGrace))
-    ) &&
-    !isFullDayWorked;
+  // Policy (2 Cycles of 3): #1, #2 Grace -> #3 Half-Day Cut -> #4, #5 Grace -> #6+ Half-Day Cut
+  const isHalfDayPenalty = isMispunch
+    ? Boolean(diagnostics?.isOverGrace)
+    : !isLeave &&
+      !isWeekoff &&
+      !isAbsentExplicit &&
+      (recStatus === 'half-day' || hasPenaltyMarker) &&
+      !isFullDayWorked;
 
   let status: AttendanceStatus | 'blank' = 'blank';
   if (isLeave) {

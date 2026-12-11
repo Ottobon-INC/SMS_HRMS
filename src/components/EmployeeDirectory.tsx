@@ -599,6 +599,12 @@ export default function EmployeeDirectory({
               <AttendanceModule
                 language={language}
                 attendanceRecords={activeEmployee.attendanceRecords}
+                leaveRequests={activeEmployee.leaveRequests || []}
+                missedPunchRequests={activeEmployee.missedPunchRequests || []}
+                shifts={activeEmployee.shifts || []}
+                joiningDate={activeEmployee.joiningDate}
+                employeeId={activeEmployee.id}
+                employeeName={activeEmployee.name}
               />
             </div>
           )}

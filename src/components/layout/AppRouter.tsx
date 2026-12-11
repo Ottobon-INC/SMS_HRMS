@@ -187,6 +187,12 @@ export const AppRouter: React.FC<AppRouterProps> = ({
         <AttendanceModule
           language={language}
           attendanceRecords={currentUser.attendanceRecords}
+          leaveRequests={currentUser.leaveRequests || []}
+          missedPunchRequests={currentUser.missedPunchRequests || []}
+          shifts={currentUser.shifts || []}
+          joiningDate={currentUser.joiningDate}
+          employeeId={currentUser.id}
+          employeeName={currentUser.name}
         />
       );
     case 'employeeMissedPunches':

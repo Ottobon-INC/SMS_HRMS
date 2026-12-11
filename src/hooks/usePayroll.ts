@@ -105,11 +105,19 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
       });
     }
 
-    // Missed Punch Penalty deduction: 0.5 day cut per penalty half day
+    // Missed Punch Penalty deduction: 0.5 day cut per penalty occurrence (#3, #6+)
     if ((stats.missedPunchPenaltyHalfDays || 0) > 0) {
       deductionsArr.push({
         nameKey: 'missedPunchPenalty',
         amount: Math.round(stats.missedPunchPenaltyHalfDays * 0.5 * dailyPay)
+      });
+    }
+
+    // Explicit Non-Mispunch Half-Day Cut: 0.5 day cut per half-day
+    if ((stats.halfDayPenaltyDays || 0) > 0) {
+      deductionsArr.push({
+        nameKey: 'halfDayPenalty',
+        amount: Math.round(stats.halfDayPenaltyDays * 0.5 * dailyPay)
       });
     }
 

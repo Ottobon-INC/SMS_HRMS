@@ -311,7 +311,9 @@ export default function App() {
               onToggleCheckIn={toggleCheckIn}
               onAddPin={addPin}
               onApplyLeave={applyLeave}
-              onApproveLeave={approveLeave}
+              onApproveLeave={(reqId, note) =>
+                approveLeave(reqId, note, { id: currentUser?.id, name: currentUser?.name })
+              }
               onRejectLeave={rejectLeave}
               onDeleteLeave={deleteLeave}
               onSubmitAdvance={submitAdvance}

@@ -76,12 +76,8 @@ export default function AdminMissedPunches({ language, employees, adminId }: Adm
     }
   };
 
-  const getShiftInfo = (empId: string, date: string): RosterShiftInfo => {
-    return rosterShiftsMap[`${empId}_${date}`] || {
-      shiftLabel: 'General Shift',
-      shiftStart: '09:00',
-      shiftEnd: '18:00'
-    };
+  const getShiftInfo = (empId: string, date: string): RosterShiftInfo | null => {
+    return rosterShiftsMap[`${empId}_${date}`] || null;
   };
 
   const handleDirectApprove = async (req: MissedPunchRequest) => {
@@ -96,10 +92,10 @@ export default function AdminMissedPunches({ language, employees, adminId }: Adm
         adminId,
         {
           createdAt: req.createdAt,
-          scheduledShift: shiftInfo,
-          adminNote: language === 'te' 
-            ? `అడ్మిన్ ద్వారా ఆమోదించబడింది (${shiftInfo.shiftLabel})` 
-            : `Approved by admin (${shiftInfo.shiftLabel})`
+          ...(shiftInfo ? { scheduledShift: shiftInfo } : {}),
+          adminNote: language === 'te'
+            ? `అడ్మిన్ ద్వారా ఆమోదించబడింది (${shiftInfo ? shiftInfo.shiftLabel : 'అభ్యర్థన సమయం'})`
+            : `Approved by admin (${shiftInfo ? shiftInfo.shiftLabel : 'Actual Timestamp'})`
         }
       );
       await loadMissedRequests();
@@ -165,22 +161,24 @@ export default function AdminMissedPunches({ language, employees, adminId }: Adm
         </button>
       </div>
 
-      {/* Policy Card */}
+      {/* Policy Card (2-Cycle Rule matching Auto Punch-Out) */}
       <div className="bg-amber-50/60 border border-amber-200/80 rounded-2xl p-5 text-xs text-amber-900 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="font-bold flex items-center gap-2 text-amber-800">
             <FileWarning className="w-4 h-4 text-amber-600" />
-            <span>{language === 'te' ? 'మిస్డ్ పంచ్ కటింగ్ నిబంధనలు (Missed Punch Policy):' : 'Missed Punch Deduction Policy:'}</span>
+            <span>{language === 'te' ? 'మిస్డ్ & ఆటో పంచ్-అవుట్ కటింగ్ నిబంధనలు (2-Cycle Policy):' : 'Missed Punch & Auto Punch-Out Deduction Policy (2 Cycles):'}</span>
           </div>
           <p className="text-amber-700 leading-relaxed">
             {language === 'te'
-              ? '1 మరియు 2 మిస్డ్ పంచ్‌లు: ఉచితం / గ్రేస్ (₹0). 3వ మిస్డ్ పంచ్ నుండి ప్రతి ఒక్క మిస్డ్ పంచ్‌కు నేరుగా 0.5 రోజు (హాఫ్-డే) కట్ అవుతుంది (బఫర్ పీరియడ్ లేదు).'
-              : '1st & 2nd missed punches: Free / Grace (₹0). From the 3rd missed punch onwards, every single missed punch directly incurs a 0.5 day (Half-Day) deduction.'}
+              ? 'సైకిల్ 1: #1 & #2 గ్రేస్ (₹0), #3 హాఫ్-డే కట్. సైకిల్ 2: #4 & #5 గ్రేస్ (₹0), #6 నుండి ప్రతి మిస్డ్ లేదా ఆటో పంచ్-అవుట్‌కు 0.5 రోజు కట్ అవుతుంది.'
+              : 'Cycle 1: #1 & #2 Grace (₹0), #3 Half-Day Cut (0.5d). Cycle 2: #4 & #5 Grace (₹0), from #6 onwards every Missed Punch or Auto Punch-Out incurs a 0.5-day cut.'}
           </p>
         </div>
         <div className="flex flex-wrap gap-2 text-[11px] font-mono shrink-0">
-          <span className="bg-white/80 border border-amber-200 px-2.5 py-1 rounded-lg">1–2: ₹0 (Grace)</span>
-          <span className="bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-lg font-bold">3+: 0.5 Cut / punch</span>
+          <span className="bg-white/80 border border-amber-200 px-2.5 py-1 rounded-lg">1–2: Grace</span>
+          <span className="bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-lg font-bold">3rd: 0.5d Cut</span>
+          <span className="bg-white/80 border border-amber-200 px-2.5 py-1 rounded-lg">4–5: Grace</span>
+          <span className="bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-lg font-bold">6+: 0.5d Cut</span>
         </div>
       </div>
 
@@ -203,10 +201,12 @@ export default function AdminMissedPunches({ language, employees, adminId }: Adm
               const isPending = req.status === 'pending';
               const isApproved = req.status === 'approved';
               const isRejected = req.status === 'rejected';
-              const dayRecord = emp?.attendanceRecords?.find(r => r.date === req.missedDate);
-              const dayLog = emp?.checkInLogs?.find(l => l.date === req.missedDate);
-              const hasCheckIn = !!(dayRecord?.checkInTime || dayLog?.checkInTime);
-              const isInvalidOut = req.punchType === 'out' && (!hasCheckIn || dayRecord?.status === 'leave' || dayRecord?.status === 'absent');
+              const dayRecords = (emp?.attendanceRecords || []).filter(r => r.date === req.missedDate);
+              const dayLogs = (emp?.checkInLogs || []).filter(l => l.date === req.missedDate);
+              const dayRecord = dayRecords[0];
+              const recordedInTime = dayRecords.find(r => r.checkInTime)?.checkInTime || dayLogs.find(l => l.checkInTime)?.checkInTime;
+              const hasCheckIn = Boolean(recordedInTime);
+              const isInvalidOut = req.punchType === 'out' && (!hasCheckIn || dayRecords.some(r => r.status === 'leave' || r.status === 'absent'));
               const shift = getShiftInfo(req.employeeId, req.missedDate);
               const appliedTimeStr = formatAppliedAt(req.createdAt);
               const isProcessingThis = processingId === req.id;
@@ -239,7 +239,14 @@ export default function AdminMissedPunches({ language, employees, adminId }: Adm
                       <div className="flex items-center gap-1.5 bg-slate-100/80 px-2.5 py-1 rounded-lg border border-slate-200/60 font-medium">
                         <Briefcase className="w-3.5 h-3.5 text-teal-600 shrink-0" />
                         <span>
-                          {language === 'te' ? 'షిఫ్ట్:' : 'Shift:'} <strong className="text-slate-800">{shift.shiftLabel}</strong> ({shift.shiftStart} - {shift.shiftEnd})
+                          {language === 'te' ? 'షిఫ్ట్:' : 'Shift:'}{' '}
+                          {shift ? (
+                            <><strong className="text-slate-800">{shift.shiftLabel}</strong> ({shift.shiftStart} - {shift.shiftEnd})</>
+                          ) : (
+                            <strong className="text-slate-800">
+                              {recordedInTime ? `In: ${recordedInTime}` : 'Open Window (06:00–10:30)'}
+                            </strong>
+                          )}
                         </span>
                       </div>
 

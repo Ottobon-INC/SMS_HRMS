@@ -11,12 +11,16 @@ export function useLeaves(isLocalMode: boolean, loadData: () => Promise<void>) {
     await loadData();
   };
 
-  const approveLeave = async (id: string, note?: string) => {
+  const approveLeave = async (
+    id: string,
+    note?: string,
+    approver?: leaveService.LeaveApproverInfo
+  ) => {
     if (isLocalMode) {
       alert("Leaves can only be approved in online mode.");
       return;
     }
-    await leaveService.updateLeaveRequestStatus(id, 'Approved', note);
+    await leaveService.updateLeaveRequestStatus(id, 'Approved', note, approver);
     await loadData();
   };
 

@@ -16,6 +16,7 @@ const STANDARD_DEDUCTION_KEYS = [
   'lossOfPay',
   'absentPenalty',
   'missedPunchPenalty',
+  'halfDayPenalty',
   'advanceInstallment',
   'advanceInstallment_salary',
   'advanceInstallment_medical'
@@ -184,11 +185,16 @@ export default function PayrollModule({
   const liveMissedPunchDeduction = (stats.missedPunchPenaltyHalfDays || 0) > 0
     ? Math.round(stats.missedPunchPenaltyHalfDays * 0.5 * dailyPay)
     : 0;
+  const liveHalfDayDeduction = (stats.halfDayPenaltyDays || 0) > 0
+    ? Math.round(stats.halfDayPenaltyDays * 0.5 * dailyPay)
+    : 0;
 
-  // Build active deductions list: ensure LOP (1x), Absent (2x), and Missed Punch penalties are applied unless manually edited
+  // Build active deductions list: keep LOP, Absent, Missed Punch, and Half-Day cuts cleanly separated unless manually edited
   let deductionsList: Deduction[] = [...baseDeductionsList];
   if (!isEditing && !activeSlip.isManuallyEdited && stats.hasData) {
-    deductionsList = deductionsList.filter(d => d.nameKey !== 'lossOfPay' && d.nameKey !== 'absentPenalty' && d.nameKey !== 'missedPunchPenalty');
+    deductionsList = deductionsList.filter(
+      d => d.nameKey !== 'lossOfPay' && d.nameKey !== 'absentPenalty' && d.nameKey !== 'missedPunchPenalty' && d.nameKey !== 'halfDayPenalty'
+    );
     if (liveLopDeduction > 0) {
       deductionsList.push({ nameKey: 'lossOfPay', amount: liveLopDeduction });
     }
@@ -197,6 +203,9 @@ export default function PayrollModule({
     }
     if (liveMissedPunchDeduction > 0) {
       deductionsList.push({ nameKey: 'missedPunchPenalty', amount: liveMissedPunchDeduction });
+    }
+    if (liveHalfDayDeduction > 0) {
+      deductionsList.push({ nameKey: 'halfDayPenalty', amount: liveHalfDayDeduction });
     }
   }
 
@@ -658,8 +667,10 @@ export default function PayrollModule({
                               : d.nameKey === 'absentPenalty'
                                 ? (language === 'te' ? 'హాజరుకాని కటింగ్ (Absent)' : 'Absent')
                                 : d.nameKey === 'missedPunchPenalty'
-                                  ? (language === 'te' ? 'మిస్డ్ పంచ్ జరిమానా' : 'Missed Punch Penalty')
-                                  : (t[d.nameKey] || d.nameKey)
+                                  ? (language === 'te' ? 'మిస్డ్ పంచ్ జరిమానా' : `Missed Punch Penalty${(stats.missedPunchPenaltyHalfDays || 0) > 0 && !activeSlip.isManuallyEdited ? ` (${stats.missedPunchPenaltyHalfDays} × 0.5d)` : ''}`)
+                                  : d.nameKey === 'halfDayPenalty'
+                                    ? (language === 'te' ? 'హాఫ్ డే కటింగ్ (Half Day)' : `Half-Day Cut${(stats.halfDayPenaltyDays || 0) > 0 && !activeSlip.isManuallyEdited ? ` (${stats.halfDayPenaltyDays} × 0.5d)` : ''}`)
+                                    : (t[d.nameKey] || d.nameKey)
                         }
                       </span>
                       <span>{d.amount.toLocaleString('en-IN')}</span>
@@ -956,6 +967,7 @@ export default function PayrollModule({
                         <option value="lossOfPay">LOP</option>
                         <option value="absentPenalty">Absent</option>
                         <option value="missedPunchPenalty">Missed Punch</option>
+                        <option value="halfDayPenalty">Half-Day Cut</option>
                         <option value="advanceInstallment_salary">Salary Advance</option>
                         <option value="advanceInstallment_medical">Medical Advance</option>
                         <option value="__custom__">Custom</option>

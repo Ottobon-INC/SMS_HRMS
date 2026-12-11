@@ -1,11 +1,14 @@
 import { AttendanceRecord, DutyRosterShift, LeaveRequest, MissedPunchRequest } from '../../types';
 import { computeWorkedHours, getIstDateStr, parseLocalDate } from './date-format';
-import { hasMispunchMarker, isHalfDayPenaltyNote, pickAuthoritativeRecord } from '../../lib/utils/attendance-mispunch';
+import {
+  calculateMissedPunchPenaltyHalfDays,
+  hasMispunchMarker,
+  isHalfDayPenaltyNote,
+  isMispunchPenaltyOccurrence,
+  pickAuthoritativeRecord,
+} from '../../lib/utils/attendance-mispunch';
 
-export function calculateMissedPunchPenaltyHalfDays(missedPunchCount: number): number {
-  if (missedPunchCount < 3) return 0;
-  return missedPunchCount - 2;
-}
+export { calculateMissedPunchPenaltyHalfDays, isMispunchPenaltyOccurrence };
 
 export function computeAttendanceStats(
   month: string,
@@ -28,7 +31,8 @@ export function computeAttendanceStats(
   let specialPaidLeaves = 0; // Maternity (With Pay), Paternity, Week Off, Holiday
   let absentDays = 0;
   let halfDays = 0;
-  let mispunchHalfDayAlreadyAccounted = 0;
+  let mispunchPenaltyHalfDays = 0;
+  let nonMispunchHalfDays = 0;
   let mispunchSequenceInMonth = 0;
 
   // Tenure check: >= 1 year by end of target month grants 2 paid leaves (1 CL + 1 SL)
@@ -132,17 +136,18 @@ export function computeAttendanceStats(
     // 1. Admin Override takes absolute precedence over automated rules
     if (rec && rec.isAdminOverride) {
       if (recStatus === 'present' || recStatus === 'mispunch') {
+        if (recStatus === 'mispunch') mispunchSequenceInMonth += 1;
         daysPresent += 1;
       } else if (recStatus === 'half-day') {
         daysPresent += 0.5;
         halfDays += 1;
         if (leave) {
           applyLeaveFraction(leave.type, 0.5);
+        } else if (isHalfDayPenaltyNote(combinedNote) || hasMispunchMarker(combinedNote)) {
+          mispunchSequenceInMonth += 1;
+          mispunchPenaltyHalfDays += 1;
         } else {
-          rawLopDays += 0.5;
-          if (isHalfDayPenaltyNote(combinedNote)) {
-            mispunchHalfDayAlreadyAccounted += 1;
-          }
+          nonMispunchHalfDays += 1;
         }
       } else if (recStatus === 'leave') {
         if (leave) {
@@ -158,14 +163,10 @@ export function computeAttendanceStats(
       continue;
     }
 
-    // 2. Approved Leave Request takes precedence on non-overridden days
+    // 2. Approved Leave Request takes full-day precedence on non-overridden days (matches Matrix 'L')
     if (leave) {
       if (leave.type === 'weekoff') {
         specialPaidLeaves += 1;
-      } else if (recStatus === 'half-day') {
-        daysPresent += 0.5;
-        halfDays += 1;
-        applyLeaveFraction(leave.type, 0.5);
       } else {
         applyLeaveFraction(leave.type, 1);
       }
@@ -197,20 +198,15 @@ export function computeAttendanceStats(
         rawLopDays += 1;
       } else if (hasMispunchEventOnDay) {
         mispunchSequenceInMonth += 1;
-        const isOverGraceMispunch = mispunchSequenceInMonth >= 3;
-        const isPenaltyDay =
-          isOverGraceMispunch ||
-          recStatus === 'half-day' ||
-          isHalfDayPenaltyNote(combinedNote) ||
-          validDayMissed.some(req => (req.adminNote || '').toLowerCase().includes('half-day'));
+        // 2-Cycle Policy: #1 & #2 Grace -> #3 Half-Day Cut -> #4 & #5 Grace -> #6+ Half-Day Cut
+        const isPenaltyDay = isMispunchPenaltyOccurrence(mispunchSequenceInMonth);
 
         if (isPenaltyDay) {
           daysPresent += 0.5;
           halfDays += 1;
-          rawLopDays += 0.5;
-          mispunchHalfDayAlreadyAccounted += 1;
+          mispunchPenaltyHalfDays += 1;
         } else {
-          // 1st or 2nd Grace mispunch -> full Present (₹0 deduction)
+          // Grace mispunch (#1, #2, #4, #5) -> full Present (₹0 deduction)
           daysPresent += 1;
         }
       } else if (rec) {
@@ -219,7 +215,7 @@ export function computeAttendanceStats(
         if (recStatus === 'half-day' && !isFull8Hr) {
           daysPresent += 0.5;
           halfDays += 1;
-          rawLopDays += 0.5;
+          nonMispunchHalfDays += 1;
         } else {
           daysPresent += 1;
         }
@@ -233,22 +229,26 @@ export function computeAttendanceStats(
     }
   }
 
-  // Enforce Paid Leave Quota (excess converts to LOP)
+  // Enforce Paid Leave Quota (excess converts cleanly to LOP)
   const allowedPaid = Math.min(rawPaidLeaveDays, monthlyPaidQuota);
   const excessToLop = Math.max(0, rawPaidLeaveDays - allowedPaid);
 
   const paidLeaves = allowedPaid + specialPaidLeaves;
+  // LOP strictly represents unpaid / excess leaves (never mixed with Mispunch/Half-day cuts)
   const lopDays = rawLopDays + excessToLop;
 
   if (daysPresent < 0) daysPresent = 0;
   const leavesTaken = paidLeaves + lopDays;
 
-  // Step 4: Calculate additional Missed Punch Penalty Half-Days without double-billing stamped half-days
   const approvedMissedPunchCount = (missedPunchRequests || []).filter(
     req => (req.status || '').toLowerCase() === 'approved' && req.missedDate && req.missedDate.startsWith(month)
   ).length;
-  const rawPenaltyHalfDays = calculateMissedPunchPenaltyHalfDays(approvedMissedPunchCount);
-  const missedPunchPenaltyHalfDays = Math.max(0, rawPenaltyHalfDays - mispunchHalfDayAlreadyAccounted);
+
+  // Mispunch half-day cuts strictly follow the 2-cycle policy without double-billing
+  const totalMissedPenaltyHalfDays = Math.max(
+    mispunchPenaltyHalfDays,
+    calculateMissedPunchPenaltyHalfDays(approvedMissedPunchCount)
+  );
 
   return {
     workingDays,
@@ -259,7 +259,8 @@ export function computeAttendanceStats(
     absentDays,
     halfDays,
     hasData,
-    missedPunchCount: approvedMissedPunchCount,
-    missedPunchPenaltyHalfDays
+    missedPunchCount: mispunchSequenceInMonth,
+    missedPunchPenaltyHalfDays: totalMissedPenaltyHalfDays,
+    halfDayPenaltyDays: nonMispunchHalfDays
   };
 }

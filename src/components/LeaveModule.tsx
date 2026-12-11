@@ -109,6 +109,7 @@ export default function LeaveModule({
   const [reason, setReason] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Automatically keep leaveType aligned with available options
   React.useEffect(() => {
@@ -149,6 +150,7 @@ export default function LeaveModule({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setErrorMsg('');
     setSuccessMsg('');
 
@@ -292,6 +294,7 @@ export default function LeaveModule({
       }
     }
 
+    setIsSubmitting(true);
     try {
       await onApplyLeave(finalType, fromDate, toDate, reason);
       const isAutoLop = finalType === 'lop' && (leaveType === 'casual' || leaveType === 'sick');
@@ -310,6 +313,8 @@ export default function LeaveModule({
     } catch (err: any) {
       console.error(err);
       setErrorMsg(err.message || 'Failed to submit leave. Please check your connection.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -747,10 +752,11 @@ export default function LeaveModule({
               <button
                 id="submit-leave-btn"
                 type="submit"
-                className="w-full bg-teal-600 hover:bg-teal-700 text-white py-3 rounded-xl font-bold text-sm tracking-wide shadow-md shadow-teal-600/10 active:scale-95 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                disabled={isSubmitting}
+                className="w-full bg-teal-600 hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed text-white py-3 rounded-xl font-bold text-sm tracking-wide shadow-md shadow-teal-600/10 active:scale-95 transition-all flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Send className="w-4 h-4" />
-                {t.btnSubmitLeave}
+                {isSubmitting ? (language === 'te' ? 'సమర్పిస్తోంది...' : 'Submitting...') : t.btnSubmitLeave}
               </button>
             </form>
           </div>
