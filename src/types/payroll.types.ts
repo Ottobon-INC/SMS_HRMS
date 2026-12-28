@@ -25,6 +25,17 @@ export interface AdvanceSlipDetail {
   emiStartMonth?: string;
 }
 
+export interface OvertimeSlipDetail {
+  overtimeId: string;
+  workDate: string;
+  reasonCategory: string;
+  reasonDetails?: string;
+  approvedHours: number;
+  hourlyRate: number;
+  otMultiplier: number;
+  amount: number;
+}
+
 export interface StatutorySnapshot {
   panNo?: string;
   pfUan?: string;
@@ -32,6 +43,9 @@ export interface StatutorySnapshot {
   bankDetails?: BankDetails;
   customFields?: CustomPayrollField[];
   advanceDetails?: AdvanceSlipDetail[];
+  overtimeDetails?: OvertimeSlipDetail[];
+  totalOvertimeHours?: number;
+  totalOvertimePay?: number;
 }
 
 export interface Payslip {

@@ -25,6 +25,7 @@ interface AppSidebarProps {
   attendanceLabel: string;
   leaveLabel: string;
   payrollLabel: string;
+  pendingOvertimeCount?: number;
 }
 
 export const AppSidebar: React.FC<AppSidebarProps> = ({
@@ -35,7 +36,8 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   dashboardLabel,
   attendanceLabel,
   leaveLabel,
-  payrollLabel
+  payrollLabel,
+  pendingOvertimeCount = 0
 }) => {
   const getAvatarInitials = (name?: string) => {
     if (!name) return 'U';
@@ -131,6 +133,28 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
                   <Clock className="w-4 h-4 shrink-0" />
                 )}
                 <span>{language === 'te' ? 'మిస్ అయిన పంచ్ అవుట్స్' : 'Missed Punches'}</span>
+              </button>
+
+              <button
+                id="nav-tab-overtime-approvals"
+                onClick={() => onSelectTab('overtimeApprovals')}
+                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-bold tracking-wide transition-all uppercase cursor-pointer ${
+                  activeTab === 'overtimeApprovals'
+                    ? 'bg-teal-50 text-teal-700 font-bold'
+                    : 'text-slate-500 hover:bg-slate-50 hover:text-slate-800'
+                }`}
+              >
+                {activeTab === 'overtimeApprovals' ? (
+                  <span className="w-1.5 h-1.5 bg-teal-600 rounded-full shrink-0" />
+                ) : (
+                  <Clock className="w-4 h-4 shrink-0" />
+                )}
+                <span className="flex-1 text-left">{language === 'te' ? 'ఓవర్‌టైమ్ ఆమోదాలు' : 'Overtime Approvals'}</span>
+                {pendingOvertimeCount > 0 && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-black rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                    {pendingOvertimeCount}
+                  </span>
+                )}
               </button>
 
               <button

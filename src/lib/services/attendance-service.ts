@@ -1,6 +1,7 @@
 import { supabase } from '../../core/supabase';
 import { DB_TABLES } from '../../core/database.tables';
 import { AttendanceStatus, PunchType } from '../../types';
+import { computeWorkedHours, getIstEpochMs, isNonOvernightSessionExpiredNextDay } from '../../shared/utils/date-format';
 
 function getAuthHeader(): Record<string, string> {
   const token = localStorage.getItem('hrms_auth_token');
@@ -88,9 +89,31 @@ export async function autoPunchOutExpiredSessions(empId: string): Promise<void> 
     if (!openErr) {
       directSucceeded = true;
       if (openSessions && openSessions.length > 0) {
+        // Prefetch employee roster shifts for open session dates to respect Night / Afternoon shift end times
+        const openDates = Array.from(new Set(openSessions.map((s: any) => s.date).filter(Boolean)));
+        const rosterMap = new Map<string, any>();
+        if (openDates.length > 0) {
+          const { data: rosterRows } = await supabase
+            .from(DB_TABLES.DUTY_ROSTER)
+            .select('shift_date, shift_start, shift_end, shift_label, is_overnight')
+            .eq('employee_id', empId)
+            .in('shift_date', openDates);
+          (rosterRows || []).forEach((r: any) => rosterMap.set(r.shift_date, r));
+        }
+
+        const nowDate = new Date();
         for (const session of openSessions) {
           const stLower = String(session.status || '').toLowerCase();
           if (stLower === 'leave' || stLower === 'weekoff' || stLower === 'absent') continue;
+
+          // Respect Night/Afternoon shifts crossing midnight while expiring abandoned Morning shifts next day (>= 05:00 IST / >= 16h)
+          const rs = rosterMap.get(session.date);
+          const shiftObj = rs
+            ? { shiftStart: rs.shift_start, shiftEnd: rs.shift_end, shiftLabel: rs.shift_label, isOvernight: rs.is_overnight }
+            : null;
+          if (!isNonOvernightSessionExpiredNextDay(session.date, session.check_in_time, shiftObj, nowDate)) {
+            continue;
+          }
 
           const sessionDate = session.date;
           const monthStr = sessionDate.slice(0, 7);
@@ -226,14 +249,19 @@ export async function clockInEmployee(
   }
 
   try {
-    // Find max session number for today
+    // Check today's sessions first: avoid inserting duplicate open row if already clocked in today
     const { data: existingSessions, error: sessErr } = await supabase
       .from(DB_TABLES.ATTENDANCE)
-      .select('session_number')
+      .select('id, session_number, check_in_time, check_out_time')
       .eq('employee_id', empId)
       .eq('date', todayStr);
 
     if (sessErr) throw sessErr;
+
+    const alreadyOpenToday = (existingSessions || []).find((s: any) => s.check_in_time && s.check_out_time === null);
+    if (alreadyOpenToday) {
+      return;
+    }
 
     let nextSessionNumber = 1;
     if (existingSessions && existingSessions.length > 0) {
@@ -317,18 +345,20 @@ export async function clockOutEmployee(
   const { todayStr, timeStr } = getIstNow();
   const normalizedStatus = status ? normalizeDbStatus(status) : undefined;
 
+  let directCompleted = false;
   try {
     const { data: todaySessions, error: fetchErr } = await supabase
       .from(DB_TABLES.ATTENDANCE)
-      .select('id, date, session_number, check_out_time, punch_note')
+      .select('id, date, session_number, check_in_time, check_out_time, punch_note')
       .eq('employee_id', empId)
       .eq('date', todayStr)
       .order('session_number', { ascending: false });
 
     if (!fetchErr) {
-      let activeSession = todaySessions?.find(s => s.check_out_time === null);
+      directCompleted = true;
+      let activeSession = todaySessions?.find(s => Boolean(s.check_in_time) && s.check_out_time === null);
 
-      // If no open session today, check if there is an unclosed overnight shift from yesterday (checked in >= 16:00)
+      // If no open session today, match ANY yesterday unclosed shift (Afternoon 13:00+ or Night 20:00+) within 18 hours
       if (!activeSession) {
         const yesterdayStr = getPreviousDateStr(todayStr);
         const { data: yesterdaySessions } = await supabase
@@ -340,13 +370,13 @@ export async function clockOutEmployee(
           .not('check_in_time', 'is', null)
           .order('session_number', { ascending: false });
 
-        const overnightCandidate = (yesterdaySessions || []).find((s: any) => {
-          const inHour = Number(String(s.check_in_time || '').split(':')[0]);
-          return Number.isFinite(inHour) && inHour >= 16;
+        const nowMs = Date.now();
+        activeSession = (yesterdaySessions || []).find((s: any) => {
+          const startMs = getIstEpochMs(s.date, s.check_in_time);
+          if (startMs === null) return false;
+          const elapsedHrs = (nowMs - startMs) / 3600000;
+          return elapsedHrs >= 0 && elapsedHrs <= 18;
         });
-        if (overnightCandidate) {
-          activeSession = overnightCandidate;
-        }
       }
 
       if (activeSession) {
@@ -376,39 +406,17 @@ export async function clockOutEmployee(
           throw error;
         }
       } else {
-        let nextSession = 1;
-        if (todaySessions && todaySessions.length > 0) {
-          nextSession = Math.max(...todaySessions.map((s: any) => s.session_number || 1)) + 1;
-        }
-
-        let payload: Record<string, any> = {
-          employee_id: empId,
-          date: todayStr,
-          status: normalizedStatus || 'Present',
-          check_out_time: timeStr,
-          session_number: nextSession
-        };
-        if (photoUrl) payload.check_out_photo_url = photoUrl;
-        if (location) payload.check_out_location = location;
-        if (latLng) payload.check_out_lat_lng = latLng;
-        if (punchNote) payload.punch_note = punchNote;
-
-        for (let attempt = 0; attempt < 3; attempt++) {
-          const { error } = await supabase
-            .from(DB_TABLES.ATTENDANCE)
-            .insert([payload]);
-          if (!error) return;
-
-          const stripped = stripMissingColumns(payload, error);
-          if (stripped) {
-            payload = stripped;
-            continue;
-          }
-          throw error;
-        }
+        throw Object.assign(
+          new Error('No open check-in session found to punch out from. Please submit a Missed Punch-Out request if needed.'),
+          { code: 'NO_OPEN_SESSION' }
+        );
       }
     }
-  } catch (directErr) {
+  } catch (directErr: any) {
+    if (directErr?.code === 'NO_OPEN_SESSION') {
+      throw directErr;
+    }
+    if (directCompleted) throw directErr;
     console.warn("Direct clock-out failed, trying REST fallback:", directErr);
   }
 

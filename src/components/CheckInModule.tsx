@@ -5,28 +5,47 @@ import { translations } from '../translations';
 import LocationPinTimeline from './LocationPinTimeline';
 import { submitMissedPunchRequest } from '../lib/services/missed-punch-service';
 import { fetchRoster } from '../lib/services/roster-service';
+import { fetchPayrollConfig, PayrollConfig } from '../lib/services/payroll-config-service';
+import { OVERTIME_REASON_OPTIONS, submitOvertimeRequest } from '../lib/services/overtime-service';
+import { autoPunchOutExpiredSessions } from '../lib/services/attendance-service';
 import { getShiftPunchInWindow } from '../lib/utils/shift-window';
+import {
+  computeClaimedOvertimeHours,
+  computeWorkedHours,
+  getIstDateStr,
+  getIstTimeStr,
+  getOvertimeEligibilityConfig,
+  getPreviousIstDateStr,
+  getRequiredShiftHours,
+  getSessionElapsedSeconds,
+  isNonOvernightSessionExpiredNextDay,
+  isOvertimeEffectiveForMonthOrDate,
+} from '../shared/utils/date-format';
 
 interface CheckInModuleProps {
   language: Language;
   employeeId: string;
+  employeeName?: string;
   isCheckedIn: boolean;
-  onToggleCheckIn: (photoData?: string, punchType?: PunchType, punchNote?: string) => Promise<{success: boolean, geoError?: any, error?: string} | void>;
+  onToggleCheckIn: (photoData?: string, punchType?: PunchType, punchNote?: string, statusOverride?: import('../types').AttendanceStatus) => Promise<{success: boolean, geoError?: any, error?: string, checkOutTime?: string, checkOutLocation?: string, workDate?: string} | void>;
   logs: CheckInLog[];
   todayWorkedSeconds: number;
   pins: LocationPin[];
   onAddPin: (pinType: PinType, label?: string, photoData?: string) => Promise<{ success: boolean; error?: string }>;
+  onRefreshData?: () => Promise<void> | void;
 }
 
 export default function CheckInModule({
   language,
   employeeId,
+  employeeName,
   isCheckedIn,
   onToggleCheckIn,
   logs,
   todayWorkedSeconds,
   pins,
-  onAddPin
+  onAddPin,
+  onRefreshData
 }: CheckInModuleProps) {
   const t = translations[language];
   const [runningSeconds, setRunningSeconds] = useState(0);
@@ -38,32 +57,65 @@ export default function CheckInModule({
   const [geoError, setGeoError] = useState<any>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [showEndShiftConfirm, setShowEndShiftConfirm] = useState(false);
+  const [earlyReason, setEarlyReason] = useState('');
+  const [earlyStatusOverride, setEarlyStatusOverride] = useState<import('../types').AttendanceStatus | undefined>(undefined);
   const [missedPunchDate, setMissedPunchDate] = useState<string | null>(null);
   const [missedPunchReason, setMissedPunchReason] = useState('');
   const [missedPunchType, setMissedPunchType] = useState<'in' | 'out'>('out');
   const [isSubmittingRequest, setIsSubmittingRequest] = useState(false);
   const [requestSubmitted, setRequestSubmitted] = useState(false);
   const [todayShift, setTodayShift] = useState<import("../types").DutyRosterShift | null>(null);
+  const [yesterdayShift, setYesterdayShift] = useState<import("../types").DutyRosterShift | null>(null);
   const [lastPhotoData, setLastPhotoData] = useState<string | undefined>(undefined);
   const [isSystemModalOpen, setIsSystemModalOpen] = useState(false);
   const [systemReason, setSystemReason] = useState("Desktop PC without Webcam");
   const [systemCustomDetails, setSystemCustomDetails] = useState("");
   const [campReason, setCampReason] = useState("Medical Camp");
   const [campDetails, setCampDetails] = useState("");
+  const [payrollConfig, setPayrollConfig] = useState<PayrollConfig | null>(null);
+  const [isLateCheckoutModalOpen, setIsLateCheckoutModalOpen] = useState(false);
+  const [lateCheckoutReason, setLateCheckoutReason] = useState("");
+  const [lateCheckoutDetails, setLateCheckoutDetails] = useState("");
+  const [otSubmittedNotice, setOtSubmittedNotice] = useState<string | null>(null);
+  const pendingCheckoutOverrideRef = useRef<{ note?: string; status?: import('../types').AttendanceStatus }>({});
+  const pendingOtClaimRef = useRef<{
+    workDate: string;
+    checkInTime: string;
+    checkInLocation?: string;
+    punchInPhotoUrl?: string;
+    workedHours: number;
+    baseShiftHours: number;
+    triggerAfterHours: number;
+    claimedOtHours: number;
+    reasonCode: string;
+    reasonLabel: string;
+    description: string;
+  } | null>(null);
+
+  useEffect(() => {
+    fetchPayrollConfig().then(setPayrollConfig).catch(() => {});
+  }, []);
 
   useEffect(() => {
     const fetchTodayShift = async () => {
-      const today = new Date();
-      const d = new Date(today);
-      const day = d.getDay() || 7; 
-      if (day !== 1) d.setDate(d.getDate() - (day - 1));
-      d.setHours(0, 0, 0, 0);
-      const weekStartStr = d.toLocaleDateString('en-CA');
-      
-      const data = await fetchRoster(weekStartStr);
-      const todayStr = today.toLocaleDateString('en-CA');
-      const activeShift = data.find(s => s.employeeId === employeeId && s.shiftDate === todayStr && s.isPublished !== false);
-      setTodayShift(activeShift || null);
+      const todayIst = getIstDateStr();
+      const yesterdayIst = getPreviousIstDateStr(todayIst);
+      const [y, m, dayNum] = todayIst.split('-').map(Number);
+      const d = new Date(Date.UTC(y, m - 1, dayNum));
+      const day = d.getUTCDay() || 7;
+      if (day !== 1) d.setUTCDate(d.getUTCDate() - (day - 1));
+      const weekStartStr = d.toISOString().slice(0, 10);
+
+      const reqs = [fetchRoster(weekStartStr)];
+      if (yesterdayIst < weekStartStr) {
+        const prev = new Date(d);
+        prev.setUTCDate(prev.getUTCDate() - 7);
+        reqs.push(fetchRoster(prev.toISOString().slice(0, 10)));
+      }
+      const results = await Promise.all(reqs);
+      const data = results.flat();
+      setTodayShift(data.find(s => s.employeeId === employeeId && s.shiftDate === todayIst && s.isPublished !== false) || null);
+      setYesterdayShift(data.find(s => s.employeeId === employeeId && s.shiftDate === yesterdayIst && s.isPublished !== false) || null);
     };
     fetchTodayShift();
 
@@ -151,14 +203,58 @@ export default function CheckInModule({
         handlePinSubmit(undefined);
       } else {
         setLastPhotoData(undefined);
-        const result = await onToggleCheckIn(undefined, selectedPunchType, punchNote);
-        if (result && !result.success) {
-          if (result.geoError) {
-            setGeoError(result.geoError);
-          } else if (result.error) {
-            alert(result.error);
-          }
+        await executePunchToggle(undefined);
+      }
+    }
+  };
+
+  const executePunchToggle = async (photoData?: string) => {
+    const effectiveNote = pendingCheckoutOverrideRef.current.note ?? punchNote;
+    const effectiveStatus = pendingCheckoutOverrideRef.current.status ?? earlyStatusOverride;
+    const wasCheckedIn = isCheckedIn;
+    setIsProcessing(true);
+    const result = await onToggleCheckIn(photoData, selectedPunchType, effectiveNote, effectiveStatus);
+    pendingCheckoutOverrideRef.current = {};
+    setIsProcessing(false);
+
+    if (result && result.success && wasCheckedIn && pendingOtClaimRef.current) {
+      const claim = pendingOtClaimRef.current;
+      pendingOtClaimRef.current = null;
+      const outTime = result.checkOutTime || getIstTimeStr();
+      try {
+        await submitOvertimeRequest({
+          employeeId,
+          workDate: claim.workDate,
+          shiftLabel: activeShiftForDuty?.shiftLabel,
+          scheduledHours: claim.baseShiftHours,
+          totalWorkedHours: claim.workedHours,
+          claimedOtHours: claim.claimedOtHours,
+          reasonCategory: claim.reasonLabel,
+          reasonDetails: claim.description,
+          checkInTime: claim.checkInTime,
+          checkOutTime: outTime,
+          checkInLocation: claim.checkInLocation,
+          checkOutLocation: result.checkOutLocation,
+          checkInPhotoUrl: claim.punchInPhotoUrl,
+          checkOutPhotoUrl: photoData,
+        });
+        setOtSubmittedNotice(
+          `Punch-out recorded (${outTime}) & Overtime claim (${claim.claimedOtHours.toFixed(2)} hrs) submitted for Admin verification.`
+        );
+        setTimeout(() => setOtSubmittedNotice(null), 6000);
+        if (onRefreshData) {
+          await onRefreshData();
         }
+      } catch (otErr: any) {
+        console.warn('Overtime claim submission notice:', otErr);
+        alert(otErr?.message || 'Punch-out succeeded, but overtime request could not be saved. Please contact Admin.');
+      }
+    } else if (result && !result.success) {
+      pendingOtClaimRef.current = null;
+      if (result.geoError) {
+        setGeoError(result.geoError);
+      } else if (result.error) {
+        alert(result.error);
       }
     }
   };
@@ -184,18 +280,7 @@ export default function CheckInModule({
         const photoData = canvas.toDataURL('image/jpeg', 0.55);
         setLastPhotoData(photoData);
         stopCamera();
-
-        setIsProcessing(true);
-        const result = await onToggleCheckIn(photoData, selectedPunchType, punchNote);
-        setIsProcessing(false);
-
-        if (result && !result.success) {
-          if (result.geoError) {
-            setGeoError(result.geoError);
-          } else if (result.error) {
-            alert(result.error);
-          }
-        }
+        await executePunchToggle(photoData);
       }
     }
   };
@@ -232,10 +317,46 @@ export default function CheckInModule({
   const shiftWindow = getShiftPunchInWindow(todayShift);
   const isShiftLate = !isCheckedIn && shiftWindow.isLate;
 
-  // Main button click — for punch-in show category selector; for punch-out go directly to camera
-  const handleMainButtonClick = () => {
+  // Main button click — for punch-in show category selector; for punch-out check expired / buffer / OT
+  const handleMainButtonClick = async () => {
     if (isCheckedIn) {
-      // Punch-out: show confirmation prompt first
+      if (
+        activeOpenLog?.date === yesterdayStr &&
+        activeOpenLog.checkInTime &&
+        isNonOvernightSessionExpiredNextDay(activeOpenLog.date, activeOpenLog.checkInTime, activeShiftForDuty)
+      ) {
+        setIsProcessing(true);
+        try {
+          await autoPunchOutExpiredSessions(employeeId);
+          if (onRefreshData) await onRefreshData();
+          alert(
+            language === 'te'
+              ? 'నిన్నటి అసంపూర్ణ షిఫ్ట్ ఆటో పంచ్-అవుట్ (2-సైకిల్ పాలసీ) ద్వారా మూసివేయబడింది. ఇప్పుడు మీరు ఈరోజు పంచ్ ఇన్ చేయవచ్చు.'
+              : 'Yesterday’s unclosed morning/day shift was automatically closed under the 2-Cycle Auto Punch-Out policy. You can now punch in for today’s shift.'
+          );
+        } catch (err: any) {
+          alert(err?.message || 'Failed to close expired session.');
+        } finally {
+          setIsProcessing(false);
+        }
+        return;
+      }
+
+      const workedHours = parseFloat((totalSecondsToday / 3600).toFixed(2));
+      const workDate = activeOpenLog?.date || todayStr;
+      const otGrace = payrollConfig?.overtime_grace_minutes ?? 30;
+      const { baseHours, triggerAfterHours } = getOvertimeEligibilityConfig(activeShiftForDuty, otGrace);
+      const isPastBuffer = workedHours > triggerAfterHours;
+      const isOtActive = isOvertimeEffectiveForMonthOrDate(workDate, payrollConfig?.overtime_effective_month);
+
+      if (isOtActive && workedHours >= requiredShiftHours - 0.2 && isPastBuffer) {
+        setLateCheckoutReason('');
+        setLateCheckoutDetails('');
+        setIsLateCheckoutModalOpen(true);
+        return;
+      }
+
+      // Punch-out: show Early Exit / standard confirmation prompt
       setShowEndShiftConfirm(true);
     } else {
       if (shiftWindow.isEarly) {
@@ -243,7 +364,7 @@ export default function CheckInModule({
         return;
       }
       if (shiftWindow.isLate) {
-        const todayStr = new Date().toISOString().split('T')[0];
+        const todayStr = getIstDateStr();
         setMissedPunchType('in');
         setMissedPunchDate(todayStr);
         setMissedPunchReason('');
@@ -276,24 +397,23 @@ export default function CheckInModule({
     startCamera();
   };
 
-  // Live timer
+  // Live timer (supports Night / Afternoon crossing midnight in IST)
   useEffect(() => {
     let timer: any;
     if (isCheckedIn) {
-      const today = new Date().toISOString().split('T')[0];
-      const todayLogs = logs.filter(l => l.date === today);
-      const activeLog = todayLogs.find(l => l.checkOutTime === null);
+      const todayIst = getIstDateStr();
+      const yesterdayIst = getPreviousIstDateStr(todayIst);
+      const activeLog = logs.find(l => {
+        if (!l.checkInTime || l.checkOutTime !== null) return false;
+        if (l.date === todayIst) return true;
+        if (l.date === yesterdayIst) {
+          return getSessionElapsedSeconds(l.date, l.checkInTime) / 3600 <= 18;
+        }
+        return false;
+      });
 
       if (activeLog) {
-        const calculateElapsed = () => {
-          const now = new Date();
-          const [h, m, s] = activeLog.checkInTime.split(':').map(Number);
-          const checkInDate = new Date();
-          checkInDate.setHours(h, m, s, 0);
-          let diffMs = now.getTime() - checkInDate.getTime();
-          if (diffMs < 0) diffMs = 0;
-          return Math.floor(diffMs / 1000);
-        };
+        const calculateElapsed = () => getSessionElapsedSeconds(activeLog.date, activeLog.checkInTime);
         setRunningSeconds(calculateElapsed());
         timer = setInterval(() => {
           setRunningSeconds(calculateElapsed());
@@ -312,23 +432,26 @@ export default function CheckInModule({
     return `${hrs.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
+  const todayStr = getIstDateStr();
+  const yesterdayStr = getPreviousIstDateStr(todayStr);
+  const activeOpenLog = logs.find(l => {
+    if (!l.checkInTime || l.checkOutTime !== null) return false;
+    if (l.date === todayStr) return true;
+    if (l.date === yesterdayStr) {
+      return getSessionElapsedSeconds(l.date, l.checkInTime) / 3600 <= 18;
+    }
+    return false;
+  });
+  const isOvernightSession = Boolean(activeOpenLog && activeOpenLog.date === yesterdayStr);
+  const activeShiftForDuty = isOvernightSession ? (yesterdayShift || todayShift) : todayShift;
+  const requiredShiftHours = getRequiredShiftHours(activeShiftForDuty);
+
   const completedTodaySeconds = logs
-    .filter(l => l.date === new Date().toISOString().split('T')[0] && l.checkOutTime !== null)
-    .reduce((acc, log) => {
-      if (log.checkInTime && log.checkOutTime) {
-        const [h1, m1, s1] = log.checkInTime.split(':').map(Number);
-        const [h2, m2, s2] = log.checkOutTime.split(':').map(Number);
-        const sec1 = h1 * 3600 + m1 * 60 + s1;
-        const sec2 = h2 * 3600 + m2 * 60 + s2;
-        return acc + (sec2 - sec1);
-      }
-      return acc;
-    }, 0);
+    .filter(l => l.date === todayStr && l.checkOutTime !== null)
+    .reduce((acc, log) => acc + Math.round((computeWorkedHours(log.checkInTime, log.checkOutTime) || 0) * 3600), 0);
 
-  const totalSecondsToday = completedTodaySeconds + (isCheckedIn ? runningSeconds : 0);
-
-  const todayStr = new Date().toISOString().split('T')[0];
-  const todayLogs = logs.filter(l => l.date === todayStr);
+  const totalSecondsToday = (isOvernightSession ? 0 : completedTodaySeconds) + (isCheckedIn ? runningSeconds : 0);
+  const todayLogs = logs.filter(l => l.date === todayStr || (activeOpenLog && l.id === activeOpenLog.id));
 
   const punchTypeBadge = (punchType?: PunchType) => {
     if (!punchType || punchType === 'in_office') {
@@ -349,6 +472,12 @@ export default function CheckInModule({
 
   return (
     <div id="check-in-module-container" className="space-y-6">
+      {otSubmittedNotice && (
+        <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-2xl text-xs font-bold flex items-center gap-2 shadow-sm">
+          <Clock className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span>{otSubmittedNotice}</span>
+        </div>
+      )}
       {/* Upper Status Panel */}
       <div id="status-panel" className="bg-white rounded-[32px] p-8 shadow-sm border border-slate-100 flex flex-col md:flex-row items-center justify-between gap-6 transition-all duration-300">
         <div id="status-text-block" className="space-y-2 text-center md:text-left">
@@ -463,7 +592,7 @@ export default function CheckInModule({
         return;
       }
       if (shiftWindow.isLate) {
-                const todayStr = new Date().toISOString().split('T')[0];
+                const todayStr = getIstDateStr();
                 setMissedPunchType('in');
                 setMissedPunchDate(todayStr);
                 setMissedPunchReason('');
@@ -531,13 +660,14 @@ export default function CheckInModule({
                 {todayLogs.map((log, idx) => {
                   let durationStr = t.runningLive;
                   if (log.checkOutTime && log.checkInTime) {
-                    const [h1, m1, s1] = log.checkInTime.split(':').map(Number);
-                    const [h2, m2, s2] = log.checkOutTime.split(':').map(Number);
-                    const elapsed = (h2 * 3600 + m2 * 60 + s2) - (h1 * 3600 + m1 * 60 + s1);
+                    const hrs = computeWorkedHours(log.checkInTime, log.checkOutTime) || 0;
+                    const elapsed = Math.round(hrs * 3600);
                     const h = Math.floor(elapsed / 3600);
                     const m = Math.floor((elapsed % 3600) / 60);
                     const s = elapsed % 60;
                     durationStr = `${h}h ${m}m ${s}s`;
+                  } else if (!log.checkOutTime && log.checkInTime) {
+                    durationStr = `${formatTime(getSessionElapsedSeconds(log.date, log.checkInTime))} (Live)`;
                   }
 
                   return (
@@ -736,35 +866,56 @@ export default function CheckInModule({
       )}
 
       {/* End Shift Confirmation Modal */}
-      {showEndShiftConfirm && (
+      {showEndShiftConfirm && (() => {
+        const reqSecs = Math.round((requiredShiftHours - 0.2) * 3600);
+        const isEarlyExit = totalSecondsToday < reqSecs;
+        const underFourHours = totalSecondsToday < 4 * 3600;
+        const priorEarlyCount = logs.filter(l => l.punchNote && l.punchNote.toLowerCase().includes('early exit')).length;
+        const occNum = priorEarlyCount + 1;
+        const mustCutHalfDay = underFourHours || occNum === 3 || occNum >= 6;
+        return (
         <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-fadeIn">
           <div className="bg-white rounded-3xl overflow-hidden max-w-sm w-full shadow-2xl p-6 text-center">
             <div className="w-16 h-16 bg-amber-50 text-amber-500 rounded-full flex items-center justify-center mx-auto mb-4">
               <Clock className="w-8 h-8" />
             </div>
             <h3 className="font-bold text-slate-800 text-lg mb-2">
-              {totalSecondsToday < 8 * 3600 
-                ? (language === 'te' ? '⚠️ 8 గంటల పని పూర్తి కాలేదు!' : '⚠️ Incomplete Shift (Under 8 Hours)')
+              {isEarlyExit
+                ? (language === 'te' ? `⚠️ ${requiredShiftHours} గంటల పని పూర్తి కాలేదు!` : `⚠️ Incomplete Shift (Under ${requiredShiftHours} Hours)`)
                 : (language === 'te' ? 'పని ముగించాలనుకుంటున్నారా?' : 'End Shift Confirmation')}
             </h3>
-            {totalSecondsToday < 8 * 3600 ? (
-              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4 text-left space-y-1">
-                <p className="text-xs font-bold text-amber-900">
-                  {language === 'te' 
-                    ? `మీరు ఇప్పటివరకు ${formatTime(totalSecondsToday)} మాత్రమే పనిచేశారు.` 
-                    : `You have logged only ${formatTime(totalSecondsToday)} today.`}
-                </p>
-                <p className="text-[11px] text-amber-700 leading-tight">
-                  {language === 'te'
-                    ? `పూర్తి రోజుగా పరిగణించబడటానికి 8 గంటలు తప్పనిసరి (మిగిలిన సమయం: ${formatTime(8 * 3600 - totalSecondsToday)}). 8 గంటల కంటే ముందు పంచ్-అవుట్ చేస్తే ముందస్తు నిష్క్రమణ / హాఫ్-డేగా పరిగణించబడుతుంది.`
-                    : `Mandatory full shift requirement is 8 hours (Shortfall: ${formatTime(8 * 3600 - totalSecondsToday)}). Punching out before 8 hours is considered an Early Exit and may be recorded as a Half-Day.`}
-                </p>
+            {isEarlyExit ? (
+              <div className="space-y-3 mb-4 text-left">
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 space-y-1">
+                  <p className="text-xs font-bold text-amber-900">
+                    {language === 'te'
+                      ? `మీరు ఇప్పటివరకు ${formatTime(totalSecondsToday)} మాత్రమే పనిచేశారు.`
+                      : `You have logged only ${formatTime(totalSecondsToday)} (${requiredShiftHours} hrs required).`}
+                  </p>
+                  <p className="text-[11px] text-amber-700 leading-tight">
+                    {mustCutHalfDay
+                      ? `Early Exit #${occNum} (${underFourHours ? 'under 4 hrs worked' : '2-Cycle Policy cut'}): will be recorded as Half-Day (0.5d deduction).`
+                      : `Early Exit #${occNum} (2-Cycle Grace): Mandatory reason required; #1–#2 and #4–#5 remain Grace, while #3 and #6+ incur a Half-Day cut.`}
+                  </p>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    {language === 'te' ? 'ముందుగా వెళ్ళడానికి కారణం *' : 'Reason for Early Exit (Mandatory) *'}
+                  </label>
+                  <textarea
+                    value={earlyReason}
+                    onChange={e => setEarlyReason(e.target.value)}
+                    rows={2}
+                    placeholder="State reason for early departure..."
+                    className="w-full border border-slate-200 bg-slate-50 rounded-xl px-3 py-2 text-xs resize-none focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                  />
+                </div>
               </div>
             ) : (
               <p className="text-xs text-slate-500 mb-6">
-                {language === 'te' 
-                  ? `మీరు ఈరోజు పని చేసిన సమయం: ${formatTime(totalSecondsToday)} (8 గంటలు పూర్తయింది). దయచేసి పంచ్ అవుట్ నిర్ధారించండి.` 
-                  : `You have logged ${formatTime(totalSecondsToday)} today (8-hour shift complete). Please confirm your punch-out.`}
+                {language === 'te'
+                  ? `మీరు పని చేసిన సమయం: ${formatTime(totalSecondsToday)} (పూర్తి షిఫ్ట్ పూర్తయింది). దయచేసి పంచ్ అవుట్ నిర్ధారించండి.`
+                  : `You have logged ${formatTime(totalSecondsToday)} (shift complete). Please confirm your punch-out.`}
               </p>
             )}
             <div className="flex gap-3">
@@ -772,27 +923,171 @@ export default function CheckInModule({
                 onClick={() => setShowEndShiftConfirm(false)}
                 className="flex-1 py-3 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl transition-colors uppercase tracking-wider text-xs shadow-sm cursor-pointer"
               >
-                {language === 'te' ? 'కొనసాగించు (పని చేయండి)' : 'Keep Working'}
+                {language === 'te' ? 'కొనసాగించు' : 'Keep Working'}
               </button>
               <button
+                disabled={isEarlyExit && !earlyReason.trim()}
                 onClick={() => {
+                  if (isEarlyExit) {
+                    const note = `[Early Exit #${occNum}: ${earlyReason.trim()}]`;
+                    const nextNote = punchNote ? `${punchNote} | ${note}` : note;
+                    const nextStatus = mustCutHalfDay ? 'half-day' as const : undefined;
+                    setPunchNote(nextNote);
+                    setEarlyStatusOverride(nextStatus);
+                    pendingCheckoutOverrideRef.current = { note: nextNote, status: nextStatus };
+                  } else {
+                    setEarlyStatusOverride(undefined);
+                    pendingCheckoutOverrideRef.current = { status: undefined };
+                  }
+                  pendingOtClaimRef.current = null;
                   setShowEndShiftConfirm(false);
                   startCamera();
                 }}
-                className={`flex-1 py-3 font-bold rounded-xl transition-colors uppercase tracking-wider text-xs cursor-pointer ${
-                  totalSecondsToday < 8 * 3600
+                className={`flex-1 py-3 font-bold rounded-xl transition-colors uppercase tracking-wider text-xs cursor-pointer disabled:opacity-40 ${
+                  isEarlyExit
                     ? 'bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300'
                     : 'bg-rose-500 hover:bg-rose-600 text-white'
                 }`}
               >
-                {totalSecondsToday < 8 * 3600
+                {isEarlyExit
                   ? (language === 'te' ? 'ముందుగా నిష్క్రమించు' : 'Exit Early')
                   : (language === 'te' ? 'పంచ్ అవుట్' : 'Punch Out')}
               </button>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
+
+      {/* Late Checkout / Overtime Declaration Modal */}
+      {isLateCheckoutModalOpen && (() => {
+        const workedHours = parseFloat((totalSecondsToday / 3600).toFixed(2));
+        const workDate = activeOpenLog?.date || todayStr;
+        const otGrace = payrollConfig?.overtime_grace_minutes ?? 30;
+        const { baseHours, triggerAfterHours } = getOvertimeEligibilityConfig(activeShiftForDuty, otGrace);
+        const claimedOt = computeClaimedOvertimeHours(workedHours, baseHours, triggerAfterHours);
+        const isForgot = lateCheckoutReason === 'forgot_punch_out';
+        return (
+          <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-fadeIn">
+            <div className="bg-white rounded-3xl p-6 max-w-md w-full shadow-2xl space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 bg-indigo-50 text-indigo-600 rounded-2xl flex items-center justify-center shrink-0">
+                    <Clock className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-800 text-base">
+                      {language === 'te' ? 'లేట్ చెక్-అవుట్ / ఓవర్‌టైమ్' : 'Late Checkout / Overtime'}
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Worked {workedHours.toFixed(2)} hrs (past {baseHours}h + {otGrace}m buffer)
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsLateCheckoutModalOpen(false)}
+                  className="p-1 text-slate-400 hover:text-slate-600 rounded-lg"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="bg-indigo-50/70 border border-indigo-100 rounded-xl p-3 text-xs flex justify-between font-bold text-indigo-900">
+                <span>Claimable OT (from {baseHours}h):</span>
+                <span className="font-mono">{claimedOt.toFixed(2)} hrs</span>
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-xs font-bold text-slate-700">
+                  {language === 'te' ? 'కారణం ఎంచుకోండి *' : 'Checkout Reason *'}
+                </label>
+                <select
+                  value={lateCheckoutReason}
+                  onChange={(e) => setLateCheckoutReason(e.target.value)}
+                  className="w-full border border-slate-200 bg-slate-50 rounded-xl px-3 py-2.5 text-xs font-semibold text-slate-700"
+                >
+                  <option value="">-- Choose reason --</option>
+                  {OVERTIME_REASON_OPTIONS.map(opt => (
+                    <option key={opt.value} value={opt.value}>{opt.labelEn}</option>
+                  ))}
+                </select>
+              </div>
+
+              {isForgot ? (
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-800 font-medium">
+                  Direct punch-out immediately — no Admin verification needed and <strong>₹0 Overtime</strong>.
+                </div>
+              ) : lateCheckoutReason ? (
+                <div className="space-y-1">
+                  <label className="block text-xs font-bold text-slate-700">
+                    {language === 'te' ? 'పని వివరాలు (తప్పనిసరి) *' : 'Overtime Work Description *'}
+                  </label>
+                  <textarea
+                    value={lateCheckoutDetails}
+                    onChange={(e) => setLateCheckoutDetails(e.target.value)}
+                    rows={3}
+                    placeholder="Describe the overtime work performed..."
+                    className="w-full border border-slate-200 bg-slate-50 rounded-xl px-3 py-2 text-xs resize-none"
+                  />
+                </div>
+              ) : null}
+
+              <div className="flex gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setIsLateCheckoutModalOpen(false)}
+                  className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs uppercase cursor-pointer"
+                >
+                  {language === 'te' ? 'రద్దు' : 'Cancel'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!lateCheckoutReason || (!isForgot && !lateCheckoutDetails.trim())}
+                  onClick={() => {
+                    if (isForgot) {
+                      const tag = '[Late Checkout: Forgot to Punch Out (No OT)]';
+                      const nextNote = punchNote ? `${punchNote} | ${tag}` : tag;
+                      setPunchNote(nextNote);
+                      setEarlyStatusOverride(undefined);
+                      pendingCheckoutOverrideRef.current = { note: nextNote, status: undefined };
+                      pendingOtClaimRef.current = null;
+                    } else {
+                      const opt = OVERTIME_REASON_OPTIONS.find(o => o.value === lateCheckoutReason);
+                      const reasonLabel = opt?.labelEn || lateCheckoutReason;
+                      const tag = `[Overtime Claimed: ${claimedOt.toFixed(2)}h - ${reasonLabel}: ${lateCheckoutDetails.trim()}]`;
+                      const nextNote = punchNote ? `${punchNote} | ${tag}` : tag;
+                      setPunchNote(nextNote);
+                      setEarlyStatusOverride(undefined);
+                      pendingCheckoutOverrideRef.current = { note: nextNote, status: undefined };
+                      pendingOtClaimRef.current = {
+                        workDate,
+                        checkInTime: activeOpenLog?.checkInTime || '',
+                        checkInLocation: activeOpenLog?.checkInLocation,
+                        punchInPhotoUrl: activeOpenLog?.photoUrl,
+                        workedHours,
+                        baseShiftHours: baseHours,
+                        triggerAfterHours,
+                        claimedOtHours: claimedOt,
+                        reasonCode: lateCheckoutReason,
+                        reasonLabel,
+                        description: lateCheckoutDetails.trim(),
+                      };
+                    }
+                    setIsLateCheckoutModalOpen(false);
+                    startCamera();
+                  }}
+                  className={`flex-1 py-3 text-white font-bold rounded-xl text-xs uppercase cursor-pointer disabled:opacity-40 ${
+                    isForgot ? 'bg-teal-600 hover:bg-teal-700' : 'bg-indigo-600 hover:bg-indigo-700'
+                  }`}
+                >
+                  {isForgot ? 'Proceed Punch-Out' : 'Submit OT & Punch Out'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Pin Location Modal */}
       {isPinModalOpen && (
@@ -1174,7 +1469,7 @@ export default function CheckInModule({
                       ? `షిఫ్ట్ పంచ్-ఇన్ సమయం (${shiftWindow.cutoffTime}) దాటిపోయింది. దయచేసి మిస్డ్ పంచ్ అప్లై చేయండి.`
                       : `The 30-minute punch-in window from your shift start has expired (${shiftWindow.cutoffTime}). Please apply for a Missed Punch.`);
                     setIsSystemModalOpen(false);
-                    const todayStr = new Date().toISOString().split('T')[0];
+                    const todayStr = getIstDateStr();
                     setMissedPunchType('in');
                     setMissedPunchDate(todayStr);
                     setMissedPunchReason('');
@@ -1216,42 +1511,6 @@ export default function CheckInModule({
               >
                 <Monitor className="w-4 h-4" />
                 <span>{language === 'te' ? 'పంచ్ ఇన్' : 'Punch In'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* End Shift Confirmation Modal */}
-      {showEndShiftConfirm && (
-        <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-fadeIn">
-          <div className="bg-white rounded-3xl p-8 max-w-sm w-full shadow-2xl text-center space-y-4 animate-scaleUp">
-            <div className="w-16 h-16 bg-rose-50 text-rose-500 rounded-full flex items-center justify-center mx-auto mb-4">
-              <LogOut className="w-8 h-8" />
-            </div>
-            <h3 className="text-xl font-bold text-slate-800">
-              {language === 'te' ? 'పని ముగించాలనుకుంటున్నారా?' : 'End your shift?'}
-            </h3>
-            <p className="text-sm text-slate-500">
-              {language === 'te' 
-                ? 'మీరు ఇప్పుడు పంచ్ అవుట్ చేస్తే ఈ సెషన్ రికార్డ్ అవుతుంది. నిర్ధారించండి.' 
-                : 'Are you sure you want to end your shift? This will clock you out for the current session.'}
-            </p>
-            <div className="flex gap-3 pt-4">
-              <button
-                onClick={() => setShowEndShiftConfirm(false)}
-                className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition-colors text-xs uppercase tracking-wider"
-              >
-                {language === 'te' ? 'రద్దు' : 'Cancel'}
-              </button>
-              <button
-                onClick={() => {
-                  setShowEndShiftConfirm(false);
-                  startCamera();
-                }}
-                className="flex-1 py-3 bg-rose-500 hover:bg-rose-600 text-white font-bold rounded-xl transition-colors text-xs uppercase tracking-wider shadow-md"
-              >
-                {language === 'te' ? 'ముగించు' : 'Check Out'}
               </button>
             </div>
           </div>

@@ -10,7 +10,8 @@ function sanitizeEmployees(raw: any[]): Employee[] {
     attendanceRecords: e.attendanceRecords || [],
     checkInLogs: e.checkInLogs || [],
     locationPins: e.locationPins || [],
-    advanceRequests: e.advanceRequests || []
+    advanceRequests: e.advanceRequests || [],
+    overtimeRequests: e.overtimeRequests || []
   }));
 }
 
@@ -29,17 +30,21 @@ export function useEmployees() {
   const saveLocalData = (emps: Employee[]) => {
     try {
       // Strip heavy fields before saving to localStorage to avoid QuotaExceededError
-      const lightEmps = emps.map(emp => ({
-        ...emp,
-        checkInLogs: (emp.checkInLogs || []).slice(0, 10).map(log => ({
-          ...log,
-          photoUrl: undefined,
-        })),
-        attendanceRecords: (emp.attendanceRecords || []).slice(0, 30).map(att => ({
-          ...att,
-          photoUrl: undefined,
-        })),
-      }));
+      const lightEmps = emps.map(emp => {
+        const sortedLogs = [...(emp.checkInLogs || [])].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+        const sortedAtt = [...(emp.attendanceRecords || [])].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+        return {
+          ...emp,
+          checkInLogs: sortedLogs.slice(0, 20).map(log => ({
+            ...log,
+            photoUrl: undefined,
+          })),
+          attendanceRecords: sortedAtt.slice(0, 45).map(att => ({
+            ...att,
+            photoUrl: undefined,
+          })),
+        };
+      });
       localStorage.setItem('hrms_local_employees', JSON.stringify(lightEmps));
     } catch (storageErr) {
       console.warn('Could not cache employees to localStorage:', storageErr);

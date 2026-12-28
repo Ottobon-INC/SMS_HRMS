@@ -20,6 +20,7 @@ export const DB_TABLES = {
   MISSED_PUNCH_REQUESTS: `${TABLE_PREFIX}missed_punch_requests`,
   PERMISSION_REQUESTS: `${TABLE_PREFIX}permission_requests`,
   WEEKLY_OFF_REQUESTS: `${TABLE_PREFIX}weekly_off_requests`,
+  OVERTIME_REQUESTS: `${TABLE_PREFIX}overtime_requests`,
 
   // Locations & Rostering
   OFFICE_LOCATIONS: `${TABLE_PREFIX}office_locations`,

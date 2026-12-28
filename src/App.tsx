@@ -58,6 +58,7 @@ export default function App() {
       'duty-roster': 'dutyRoster',
       'dutyRoster': 'dutyRoster',
       'missed-punches-admin': 'adminMissedPunches',
+      'overtime-approvals': 'overtimeApprovals',
       'missed-punches': 'employeeMissedPunches',
       'field-duty': 'fieldDuty',
       'field-ops': 'fieldOps',
@@ -96,6 +97,7 @@ export default function App() {
       'adminSettings': 'admin-settings',
       'dutyRoster': 'duty-roster',
       'adminMissedPunches': 'missed-punches-admin',
+      'overtimeApprovals': 'overtime-approvals',
       'employeeMissedPunches': 'missed-punches',
       'fieldDuty': 'field-duty',
       'fieldOps': 'field-ops',
@@ -176,7 +178,7 @@ export default function App() {
     const adminTabs = [
       'adminDashboard', 'directory', 'attendanceOverview', 'leaveApprovals',
       'advanceApprovals', 'adminPayroll', 'officeLocations', 'specialEvents',
-      'messages', 'adminSettings', 'dutyRoster', 'adminMissedPunches', 'fieldOps', 'adminTasks'
+      'messages', 'adminSettings', 'dutyRoster', 'adminMissedPunches', 'overtimeApprovals', 'fieldOps', 'adminTasks'
     ];
     const employeeTabs = [
       'dashboard', 'attendance', 'leave', 'advance', 'payroll',
@@ -289,6 +291,10 @@ export default function App() {
           attendanceLabel={t.attendance}
           leaveLabel={t.leave}
           payrollLabel={t.payroll}
+          pendingOvertimeCount={employees.reduce(
+            (cnt, e) => cnt + (e.overtimeRequests || []).filter(o => o.status === 'pending').length,
+            0
+          )}
         />
 
         {/* Main Content Area */}
@@ -338,6 +344,7 @@ export default function App() {
               onUpdateTask={updateTask}
               onDeleteTask={deleteTask}
               onUpdateTaskStatus={updateTaskStatus}
+              onRefreshData={loadData}
             />
           </React.Suspense>
         </main>
@@ -349,6 +356,10 @@ export default function App() {
         language={language}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
+        pendingOvertimeCount={employees.reduce(
+          (cnt, e) => cnt + (e.overtimeRequests || []).filter(o => o.status === 'pending').length,
+          0
+        )}
       />
 
       {/* User Profile Modal */}

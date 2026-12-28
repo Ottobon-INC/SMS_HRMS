@@ -2,9 +2,16 @@ import React, { useState, useEffect } from 'react';
 import { Calendar, UserCheck, AlertCircle, ArrowLeft, Users, Check, Moon, HelpCircle, MapPin, Clock, FileWarning, CheckCircle, XCircle, Trash2, ShieldCheck, Save, List, LayoutGrid } from 'lucide-react';
 import { Language, Employee, AttendanceStatus, MissedPunchRequest } from '../types';
 import { translations } from '../translations';
-import { generateMonthOptions, formatMonth, getIstDateStr } from '../lib/utils';
+import {
+  generateMonthOptions,
+  formatMonth,
+  getIstDateStr,
+  getIstMonthStr,
+  getPreviousIstDateStr,
+  getSessionElapsedSeconds,
+} from '../lib/utils';
 import LocationPinTimeline from './LocationPinTimeline';
-import { resolveDayAttendance } from '../lib/utils/attendance-mispunch';
+import { resolveDayAttendance, resolveEffectiveShiftForDay } from '../lib/utils/attendance-mispunch';
 import { computeWorkedHours } from '../shared/utils/date-format';
 
 interface AdminAttendanceProps {
@@ -75,26 +82,28 @@ export default function AdminAttendance({
   }, []);
 
   const calculateLiveHours = (emp: Employee) => {
-    const todayLogs = emp.checkInLogs?.filter(l => l.date === todayStr) || [];
-    if (todayLogs.length === 0) return null;
+    const yesterdayStr = getPreviousIstDateStr(todayStr);
+    const activeLogs = (emp.checkInLogs || []).filter(l => {
+      if (!l.checkInTime) return false;
+      if (l.date === todayStr) return true;
+      if (l.date === yesterdayStr && !l.checkOutTime) {
+        return getSessionElapsedSeconds(l.date, l.checkInTime, now) / 3600 <= 18;
+      }
+      return false;
+    });
+    if (activeLogs.length === 0) return null;
 
     let totalSecs = 0;
     let isCurrentlyActive = false;
 
-    todayLogs.forEach(log => {
+    activeLogs.forEach(log => {
       if (log.checkInTime) {
-        const [h1, m1, s1] = log.checkInTime.split(':').map(Number);
-        const sec1 = h1 * 3600 + m1 * 60 + s1;
-        let sec2 = 0;
         if (log.checkOutTime) {
-          const [h2, m2, s2] = log.checkOutTime.split(':').map(Number);
-          sec2 = h2 * 3600 + m2 * 60 + s2;
+          const hrs = computeWorkedHours(log.checkInTime, log.checkOutTime) || 0;
+          totalSecs += Math.round(hrs * 3600);
         } else {
           isCurrentlyActive = true;
-          sec2 = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
-        }
-        if (sec2 > sec1) {
-          totalSecs += (sec2 - sec1);
+          totalSecs += getSessionElapsedSeconds(log.date, log.checkInTime, now);
         }
       }
     });
@@ -126,19 +135,21 @@ export default function AdminAttendance({
   const presentToday = todayResolved.filter(({ emp, resolved }) =>
     emp.isCheckedIn ||
     resolved.status === 'present' ||
+    resolved.status === 'half-day' ||
     resolved.status === 'mispunch' ||
     resolved.isMispunch
   ).length;
 
   const leaveToday = todayResolved.filter(({ resolved }) => resolved.status === 'leave').length;
   const weekoffToday = todayResolved.filter(({ resolved }) => resolved.status === 'weekoff').length;
-  const absentToday = Math.max(0, totalEmployees - presentToday - leaveToday - weekoffToday);
+  const holidayToday = todayResolved.filter(({ resolved }) => resolved.status === 'holiday').length;
+  const absentToday = Math.max(0, totalEmployees - presentToday - leaveToday - weekoffToday - holidayToday);
 
   // Filter employees for the selected month:
   // Active employees are always shown.
   // Inactive employees are hidden from current & upcoming months unless 'showInactive' is checked.
   // In past months, inactive employees are shown only if they actually worked / have attendance records in that month.
-  const currentMonthStr = new Date().toISOString().slice(0, 7);
+  const currentMonthStr = getIstMonthStr();
   const displayedEmployees = employees.filter(emp => {
     if (emp.role === 'admin') return false;
     if (emp.status !== 'inactive') return true;
@@ -166,6 +177,7 @@ export default function AdminAttendance({
     let presentCount = 0;
     let mispunchCount = 0;
     let halfDayCount = 0;
+    let halfDayGraceCount = 0;
     let leaveCount = 0;
     let absentCount = 0;
 
@@ -182,8 +194,14 @@ export default function AdminAttendance({
       } else if (resolved.status === 'present') {
         presentCount += 1;
       } else if (resolved.status === 'half-day') {
-        halfDayCount += 1;
-        presentCount += 0.5;
+        if (resolved.isHalfDayPenalty) {
+          halfDayCount += 1;
+          presentCount += 0.5;
+        } else {
+          // 2-Cycle Early Exit Grace (#1, #2, #4, #5): visually amber H on Matrix, ₹0 cut (full 1.0 Present)
+          halfDayGraceCount += 1;
+          presentCount += 1;
+        }
       } else if (resolved.status === 'leave') {
         leaveCount += 1;
       } else if (resolved.status === 'absent') {
@@ -198,6 +216,7 @@ export default function AdminAttendance({
       presentCount,
       mispunchCount,
       halfDayCount,
+      halfDayGraceCount,
       leaveCount,
       absentCount
     };
@@ -421,7 +440,7 @@ export default function AdminAttendance({
                   </td>
                 </tr>
               ) : (
-                matrixRows.map(({ emp, cells, presentCount, mispunchCount, halfDayCount, absentCount }) => (
+                matrixRows.map(({ emp, cells, presentCount, mispunchCount, halfDayCount, halfDayGraceCount, absentCount }) => (
                   <tr key={emp.id} className="hover:bg-slate-50/50">
                     <td className="p-4 truncate">
                       <p className="text-xs font-bold text-slate-800 leading-none flex items-center gap-1.5">
@@ -452,13 +471,19 @@ export default function AdminAttendance({
                         >
                           M:{mispunchCount}
                         </span>
-                        {halfDayCount > 0 && (
-                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
-                            H:{halfDayCount}
+                        {(halfDayCount > 0 || halfDayGraceCount > 0) && (
+                          <span
+                            className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200"
+                            title={`Half-Day / Early Exit in ${selectedMonth}: ${halfDayCount} Pay Cut (0.5d)${halfDayGraceCount > 0 ? ` + ${halfDayGraceCount} Grace (₹0)` : ''}`}
+                          >
+                            H:{halfDayCount + halfDayGraceCount}{halfDayGraceCount > 0 ? ` (${halfDayCount} cut)` : ''}
                           </span>
                         )}
                         {absentCount > 0 && (
-                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
+                          <span
+                            className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200"
+                            title={`Absents in ${selectedMonth}: ${absentCount} × 2d Pay Cut`}
+                          >
                             A:{absentCount}
                           </span>
                         )}
@@ -475,10 +500,24 @@ export default function AdminAttendance({
 
                     {cells.map(({ dayNum, dayStr, resolved }) => {
                       const status = resolved.status;
-                      const penaltyRing = resolved.isMispunch && resolved.isHalfDayPenalty ? 'ring-2 ring-amber-400' : '';
+                      const eeDiag = resolved.earlyExitDiagnostics;
+                      const isEarlyExitGraceCell = Boolean(status === 'half-day' && eeDiag?.isGrace && !resolved.isHalfDayPenalty);
+                      const penaltyRing = resolved.isMispunch && resolved.isHalfDayPenalty
+                        ? 'ring-2 ring-amber-400'
+                        : isEarlyExitGraceCell
+                          ? 'ring-2 ring-emerald-400'
+                          : '';
                       const tooltip = resolved.isMispunch
-                        ? `${emp.name}: ${dayStr} - MISPUNCH${resolved.isHalfDayPenalty ? ' (Half-Day Penalty Applied)' : ''} (Counted as Present + Mispunch)`
-                        : `${emp.name}: ${dayStr} - ${status.toUpperCase()}`;
+                        ? `${emp.name}: ${dayStr} - MISPUNCH #${resolved.mispunchDiagnostics?.occurrenceNumber || ''}${resolved.isHalfDayPenalty ? ' (0.5d Pay Cut)' : ' (Grace — ₹0 Cut)'}`
+                        : isEarlyExitGraceCell && eeDiag
+                          ? `${emp.name}: ${dayStr} - HALF-DAY (Early Exit #${eeDiag.occurrenceNumber} of ${eeDiag.monthlyTotal} — Grace ₹0 Cut)`
+                          : status === 'half-day' && eeDiag
+                            ? `${emp.name}: ${dayStr} - HALF-DAY (Early Exit #${eeDiag.occurrenceNumber} of ${eeDiag.monthlyTotal} — 0.5d Pay Cut)`
+                            : status === 'half-day'
+                              ? `${emp.name}: ${dayStr} - HALF-DAY (0.5d Pay Cut)`
+                              : status === 'absent'
+                                ? `${emp.name}: ${dayStr} - ABSENT (2d Pay Cut)`
+                                : `${emp.name}: ${dayStr} - ${status.toUpperCase()}`;
 
                       // Render grid square
                       return (
@@ -546,8 +585,8 @@ export default function AdminAttendance({
                 return flatEntries.map(({ emp, dayStr, resolved }) => {
                   const assignedShift = (emp.shifts || []).find((s) => s.shiftDate === dayStr);
                   const shiftText = assignedShift
-                    ? `${assignedShift.shiftLabel} (${assignedShift.shiftStart.slice(0, 5)}–${assignedShift.shiftEnd.slice(0, 5)})`
-                    : (resolved.mispunchDiagnostics?.shiftLabelDisplay || 'Open Window (06:00–10:30)');
+                    ? `${assignedShift.shiftLabel} (${assignedShift.shiftStart.slice(0, 5)}–${assignedShift.shiftEnd.slice(0, 5)}${assignedShift.isOvernight ? ' +1' : ''})`
+                    : (resolved.mispunchDiagnostics?.shiftLabelDisplay || resolveEffectiveShiftForDay(assignedShift, resolved.punchInTime).shiftLabel);
                   const worked = resolved.totalHours ?? computeWorkedHours(resolved.punchInTime, resolved.punchOutTime);
                   const st = resolved.status;
                   const badgeStyle = st === 'present'
@@ -561,11 +600,31 @@ export default function AdminAttendance({
                           : st === 'mispunch'
                             ? 'bg-purple-100 text-purple-800 border-purple-200'
                             : 'bg-slate-100 text-slate-700 border-slate-200';
+                  const eeDiag = resolved.earlyExitDiagnostics;
+                  const isEarlyExitGrace = Boolean(st === 'half-day' && eeDiag?.isGrace && !resolved.isHalfDayPenalty);
                   const detailNote = resolved.mispunchDiagnostics
-                    ? `#${resolved.mispunchDiagnostics.occurrenceNumber} of ${resolved.mispunchDiagnostics.monthlyTotal} (${resolved.mispunchDiagnostics.isOverGrace ? '0.5d Cut' : 'Grace'}): ${resolved.mispunchDiagnostics.causeTitle}`
+                    ? `#${resolved.mispunchDiagnostics.occurrenceNumber} of ${resolved.mispunchDiagnostics.monthlyTotal} (${resolved.mispunchDiagnostics.isOverGrace ? '0.5d Pay Cut' : 'Grace — ₹0 Cut'}): ${resolved.mispunchDiagnostics.causeTitle}`
                     : resolved.leaveReq
                       ? `Leave: ${resolved.leaveReq.type.toUpperCase()} (${resolved.leaveReq.reason || 'Approved'})`
-                      : resolved.combinedNote || (st === 'absent' ? 'No punch or approved leave' : 'Regular');
+                      : isEarlyExitGrace && eeDiag
+                        ? `Early Exit #${eeDiag.occurrenceNumber} of ${eeDiag.monthlyTotal} Grace (₹0 Cut): worked ${worked !== null ? worked.toFixed(2) : 0}h / ${eeDiag.requiredHours}h${eeDiag.reason ? ` — "${eeDiag.reason}"` : ''}`
+                        : st === 'half-day' && eeDiag
+                          ? `Early Exit #${eeDiag.occurrenceNumber} of ${eeDiag.monthlyTotal}: worked ${worked !== null ? worked.toFixed(2) : 0}h / ${eeDiag.requiredHours}h (0.5d Pay Cut)${eeDiag.reason ? ` — "${eeDiag.reason}"` : ''}`
+                          : st === 'half-day'
+                            ? (resolved.combinedNote || `Incomplete Shift: worked ${worked !== null ? worked.toFixed(2) : 0}h / ${resolved.requiredHours}h (0.5d Pay Cut)`)
+                            : resolved.combinedNote || (st === 'absent' ? 'No punch or approved leave (2d Pay Cut)' : 'Regular');
+
+                  const statusLabel = resolved.isMispunch
+                    ? `Mispunch #${resolved.mispunchDiagnostics?.occurrenceNumber || ''}${resolved.isHalfDayPenalty ? ' (0.5d Cut)' : ' (Grace ₹0)'}`
+                    : isEarlyExitGrace && eeDiag
+                      ? `HALF-DAY #${eeDiag.occurrenceNumber} (Grace ₹0)`
+                      : st === 'half-day' && eeDiag
+                        ? `HALF-DAY #${eeDiag.occurrenceNumber} (0.5d Cut)`
+                        : st === 'half-day'
+                          ? 'HALF-DAY (0.5d Cut)'
+                          : st === 'absent'
+                            ? 'ABSENT (2d Cut)'
+                            : st.toUpperCase();
 
                   return (
                     <tr
@@ -587,9 +646,7 @@ export default function AdminAttendance({
                       </td>
                       <td className="p-3 whitespace-nowrap">
                         <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${badgeStyle} ${resolved.isMispunch && resolved.isHalfDayPenalty ? 'ring-1 ring-amber-400' : ''}`}>
-                          {resolved.isMispunch
-                            ? `Mispunch #${resolved.mispunchDiagnostics?.occurrenceNumber || ''}${resolved.isHalfDayPenalty ? ' (0.5d Cut)' : ' (Grace)'}`
-                            : st.toUpperCase()}
+                          {statusLabel}
                         </span>
                       </td>
                     </tr>
@@ -646,8 +703,8 @@ export default function AdminAttendance({
         // Shift info lookup
         const assignedShift = (emp.shifts || []).find(s => s.shiftDate === editTarget.date);
         const shiftDisplay = assignedShift
-          ? `${assignedShift.shiftLabel || 'Shift'}: ${assignedShift.shiftStart} - ${assignedShift.shiftEnd}`
-          : (resolvedDay.mispunchDiagnostics?.shiftLabelDisplay || 'Open Window (06:00–10:30)');
+          ? `${assignedShift.shiftLabel || 'Shift'}: ${assignedShift.shiftStart} - ${assignedShift.shiftEnd}${assignedShift.isOvernight ? ' (+1 Day)' : ''}`
+          : (resolvedDay.mispunchDiagnostics?.shiftLabelDisplay || resolveEffectiveShiftForDay(assignedShift, resolvedDay.punchInTime).shiftLabel);
 
         const punchInTime = resolvedDay.punchInTime;
         const punchOutTime = resolvedDay.punchOutTime;
@@ -791,16 +848,17 @@ export default function AdminAttendance({
                   );
                 }
 
-                // 1. Full 8-Hour Shift Completed -> GUARANTEED PRESENT (Zero deduction)
+                // 1. Full Required Shift Completed -> GUARANTEED PRESENT (Zero deduction)
                 if (isFullDayWorked) {
+                  const reqHrs = resolvedDay.requiredHours || 8;
                   return (
                     <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 text-xs text-emerald-900 space-y-1.5 shadow-xs">
                       <div className="flex items-center gap-1.5 font-bold text-sm text-emerald-800">
                         <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-                        <span>Present — Full 8-Hour Shift Completed</span>
+                        <span>Present — Full {reqHrs}-Hour Shift Completed</span>
                       </div>
                       <p className="text-emerald-800 text-[11px] leading-relaxed">
-                        Employee completed the full mandatory 8-hour shift ({punchInTime} to {punchOutTime}, Total: <strong>{totalHours} hrs</strong>). Standard shift requirement fulfilled with <strong>Zero Salary Deduction (Present)</strong>.
+                        Employee completed the mandatory {reqHrs}-hour shift ({punchInTime} to {punchOutTime}{punchInTime && punchOutTime && punchOutTime < punchInTime ? ' (+1 Day)' : ''}, Total: <strong>{totalHours} hrs</strong>). Standard shift requirement fulfilled with <strong>Zero Salary Deduction (Present)</strong>.
                       </p>
                     </div>
                   );
@@ -844,48 +902,75 @@ export default function AdminAttendance({
                 }
 
                 if (currentEffectiveStatus === 'half-day') {
+                  const eeDiag = resolvedDay.earlyExitDiagnostics;
                   const earlyExitMatch = note.match(/\[Early Exit #(\d+):\s*(.*?)\]/i);
                   const missedMatch = note.match(/Missed #(\d+)/i);
                   const isAutoMissed = lowerNote.includes('auto-closed by system (missed punch)') || lowerNote.includes('missed #');
-                  const isWorkShortfall = totalHours !== null && totalHours < 8.0;
+                  const reqHrs = resolvedDay.requiredHours || 8;
+                  const isWorkShortfall = totalHours !== null && totalHours < reqHrs - 0.2;
 
-                  // 1. Early Departure by Occurrence (under 8 hours)
-                  if (earlyExitMatch) {
-                    const occNum = earlyExitMatch[1];
-                    const occReason = earlyExitMatch[2] || 'Not specified';
+                  // 1. Early Departure (Grace #1/#2/#4/#5 shows amber H + Grace ₹0 Cut badge; Cut #3/#6+/<4h/DB Half-day shows 0.5d Pay Cut badge)
+                  if (eeDiag || earlyExitMatch) {
+                    const occNum = eeDiag?.occurrenceNumber ?? (earlyExitMatch ? earlyExitMatch[1] : '?');
+                    const totalMo = eeDiag?.monthlyTotal ?? occNum;
+                    const occReason = eeDiag?.reason || earlyExitMatch?.[2] || '';
+                    const isGraceEarly = Boolean(eeDiag?.isGrace && !resolvedDay.isHalfDayPenalty);
+                    const cutCauseText = eeDiag?.isExplicitHalfDay
+                      ? 'Marked as Half-Day in attendance log'
+                      : eeDiag?.isUnderHalfShift
+                        ? 'Worked under 4.0 hrs (hard Half-Day floor)'
+                        : isGraceEarly
+                          ? `Early Exit #${occNum} of ${totalMo} falls in 2-Cycle Grace (#1, #2, #4, #5)`
+                          : `Early Exit #${occNum} of ${totalMo} exceeded 2-Cycle Grace (#3 / #6+)`;
                     return (
                       <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900 space-y-2 shadow-xs">
-                        <div className="flex items-center gap-1.5 font-bold text-sm text-amber-800">
-                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                          <span>Half-Day Applied: Early Shift Exit #{occNum}</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 font-bold text-sm text-amber-800">
+                            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                            <span>
+                              Half-Day ({isGraceEarly ? `Early Exit #${occNum} of ${totalMo} — Grace` : `Early Exit #${occNum} of ${totalMo}`})
+                            </span>
+                          </div>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black shrink-0 ${
+                            isGraceEarly ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' : 'bg-amber-200 text-amber-900'
+                          }`}>
+                            {isGraceEarly ? 'Grace — ₹0 Cut' : '0.5d Pay Cut'}
+                          </span>
                         </div>
                         <div className="text-amber-800 text-[11px] leading-relaxed space-y-1">
                           <p>
-                            Employee punched out at <strong>{punchOutTime || 'early'}</strong> before completing 8 hours of work (logged: <strong>{totalHours || 0} hrs</strong>).
+                            Employee punched out at <strong>{punchOutTime || 'early'}</strong> before completing {reqHrs} hours of work (logged: <strong>{totalHours ?? 0} hrs</strong> — {cutCauseText}).
                           </p>
                           <p>
-                            <strong>Company Policy:</strong> The 1st and 2nd early exits in a month are Grace (₹0). From the <strong>3rd occurrence onwards</strong>, early departure automatically incurs a <strong>0.5-Day (Half-Day) deduction</strong>.
+                            <strong>2-Cycle Early Exit Policy:</strong> Cycle 1 (#1 &amp; #2) = <strong>Grace (₹0)</strong>, #3 = <strong>0.5d Cut</strong>; Cycle 2 (#4 &amp; #5) = <strong>Grace (₹0)</strong>; from <strong>#6 onwards</strong> or <strong>&lt; 4.0 hrs</strong>, Half-Day (0.5d cut) applies. Visually marked <strong>H</strong> on the matrix for clarity.
                           </p>
-                          <div className="bg-amber-100/70 p-2 rounded-xl text-[11px] font-mono mt-1 text-amber-900">
-                            <strong>Reason Provided:</strong> "{occReason}"
-                          </div>
+                          {(occReason || note) && (
+                            <div className="bg-amber-100/70 p-2 rounded-xl text-[11px] font-mono mt-1 text-amber-900">
+                              <strong>Recorded Reason / Note:</strong> {occReason ? `"${occReason}"` : note}
+                            </div>
+                          )}
                         </div>
                       </div>
                     );
                   }
 
-                  // 2. Missed Punch Penalty (3rd+ Missed Punch in Month)
+                  // 2. Missed Punch Penalty (3rd / 6th+ Missed Punch in Month)
                   if (missedMatch || isAutoMissed) {
                     const missedNum = missedMatch ? missedMatch[1] : '3+';
                     return (
                       <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900 space-y-2 shadow-xs">
-                        <div className="flex items-center gap-1.5 font-bold text-sm text-amber-800">
-                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                          <span>Half-Day Penalty: Missed Punch #{missedNum} Exceeded Grace</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 font-bold text-sm text-amber-800">
+                            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                            <span>Half-Day Penalty: Missed Punch #{missedNum}</span>
+                          </div>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-200 text-amber-900 shrink-0">
+                            0.5d Pay Cut
+                          </span>
                         </div>
                         <div className="text-amber-800 text-[11px] leading-relaxed space-y-1">
                           <p>
-                            <strong>Company Missed Punch Policy:</strong> The 1st & 2nd missed punches in a month are Grace (₹0 / Present). From the <strong>3rd missed punch onwards</strong>, every missed punch automatically incurs a <strong>0.5-Day (Half-Day) Deduction</strong>.
+                            <strong>2-Cycle Missed Punch Policy:</strong> #1 &amp; #2 Grace (₹0), #3 = <strong>0.5d Cut</strong>; #4 &amp; #5 Grace (₹0); #6+ = <strong>0.5d Cut</strong>.
                           </p>
                           <div className="bg-amber-100/70 p-2 rounded-xl text-[11px] font-mono mt-1 text-amber-900">
                             <strong>Recorded System Note:</strong> {note}
@@ -895,17 +980,22 @@ export default function AdminAttendance({
                     );
                   }
 
-                  // 3. Incomplete Working Shift (< 8 Hours)
+                  // 3. Incomplete Working Shift (< required hours without Grace/Override)
                   if (isWorkShortfall) {
-                    const shortfallHours = (8 - (totalHours || 0)).toFixed(2);
+                    const shortfallHours = (reqHrs - (totalHours || 0)).toFixed(2);
                     return (
                       <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900 space-y-2 shadow-xs">
-                        <div className="flex items-center gap-1.5 font-bold text-sm text-amber-800">
-                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                          <span>Half-Day Applied: Incomplete Shift ({totalHours} hrs worked)</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 font-bold text-sm text-amber-800">
+                            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                            <span>Half-Day Applied: Incomplete Shift ({totalHours} hrs worked)</span>
+                          </div>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-200 text-amber-900 shrink-0">
+                            0.5d Pay Cut
+                          </span>
                         </div>
                         <p className="text-amber-800 text-[11px] leading-relaxed">
-                          Standard mandatory shift requirement is 8 hours. Employee logged <strong>{totalHours} hrs</strong> (shortfall of <strong>{shortfallHours} hrs</strong>). Shifts with less than 8 hours of work are recorded as a Half-Day.
+                          Required shift duration is {reqHrs} hours. Employee logged <strong>{totalHours} hrs</strong> (shortfall of <strong>{shortfallHours} hrs</strong>) without Early Exit grace/override approval, so Half-Day (0.5d cut) applies.
                           {note && <span className="block mt-1 font-mono text-[10px] text-amber-700 bg-amber-100/60 p-1.5 rounded">Note: {note}</span>}
                         </p>
                       </div>
@@ -915,35 +1005,58 @@ export default function AdminAttendance({
                   // 4. Admin Manual Override or General Half-Day Note
                   return (
                     <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900 space-y-1.5 shadow-xs">
-                      <div className="flex items-center gap-1.5 font-bold text-sm text-amber-800">
-                        <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                        <span>Half-Day Status (0.5 Day Salary Deduction)</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-bold text-sm text-amber-800">
+                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                          <span>Half-Day Status</span>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-200 text-amber-900 shrink-0">
+                          0.5d Pay Cut
+                        </span>
                       </div>
                       <p className="text-amber-800 text-[11px] leading-relaxed">
-                        Attendance status is recorded as Half-Day.
+                        Attendance status is recorded as Half-Day (0.5 Day Salary Deduction).
                         {note && <span className="block mt-1 font-mono text-[10px] text-amber-700 bg-amber-100/60 p-1.5 rounded">Recorded Note: {note}</span>}
                       </p>
                     </div>
                   );
                 }
 
-                // If Status is Present but worked less than 8 hours (e.g. A Satyanarayana 7.81 hrs with Grace Missed #2)
-                if (editTarget.status === 'present' && totalHours !== null && totalHours < 8.0 && editTarget.date !== todayStr) {
-                  const isGrace = lowerNote.includes('grace') || lowerNote.includes('auto punch-out');
+                // If Status is Present but worked less than required shift hours
+                const reqHrs = resolvedDay.requiredHours || 8;
+                if (currentEffectiveStatus === 'present' && totalHours !== null && totalHours < reqHrs - 0.2 && editTarget.date !== todayStr) {
+                  const eeDiag = resolvedDay.earlyExitDiagnostics;
+                  const earlyExitMatch = note.match(/\[Early Exit #(\d+):\s*(.*?)\]/i);
+                  const isGrace = Boolean(eeDiag?.isGrace) || lowerNote.includes('grace') || lowerNote.includes('auto punch-out') || Boolean(earlyExitMatch);
+                  const occNum = eeDiag?.occurrenceNumber ?? (earlyExitMatch ? earlyExitMatch[1] : undefined);
+                  const totalMo = eeDiag?.monthlyTotal;
                   return (
                     <div className="bg-teal-50 border border-teal-200 rounded-2xl p-3.5 text-xs text-teal-900 space-y-1">
-                      <div className="flex items-center gap-1.5 font-bold text-teal-800">
-                        <CheckCircle className="w-4 h-4 text-teal-600 shrink-0" />
-                        <span>Present (Work Duration: {totalHours} hrs — Under 8 Hours)</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-bold text-teal-800">
+                          <CheckCircle className="w-4 h-4 text-teal-600 shrink-0" />
+                          <span>
+                            {occNum
+                              ? `Present — Early Exit #${occNum}${totalMo ? ` of ${totalMo}` : ''} (Grace Period)`
+                              : `Present (Work Duration: ${totalHours} hrs — Under ${reqHrs} Hours)`}
+                          </span>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 shrink-0">
+                          {isGrace ? 'Grace — ₹0 Cut' : '₹0 Cut (Override)'}
+                        </span>
                       </div>
                       <p className="text-teal-700 text-[11px] leading-relaxed">
-                        {isGrace ? (
+                        {eeDiag?.isGrace || earlyExitMatch ? (
                           <>
-                            <strong>Grace Period Applied:</strong> Employee logged {totalHours} hrs (shortfall: {(8 - totalHours).toFixed(2)} hrs). Retained as <strong>Present (₹0 pay cut)</strong> under company grace policy ({note}).
+                            <strong>2-Cycle Early Exit Grace:</strong> Employee worked <strong>{totalHours} hrs</strong> (required: {reqHrs} hrs, shortfall: {(reqHrs - totalHours).toFixed(2)} hrs){eeDiag?.reason || earlyExitMatch?.[2] ? ` — reason: "${eeDiag?.reason || earlyExitMatch?.[2]}"` : ''}. Retained as <strong>Present (₹0 pay cut)</strong> under Cycle Grace (#1, #2, #4, #5).
+                          </>
+                        ) : isGrace ? (
+                          <>
+                            <strong>Grace Period Applied:</strong> Employee logged {totalHours} hrs (shortfall: {(reqHrs - totalHours).toFixed(2)} hrs). Retained as <strong>Present (₹0 pay cut)</strong> under company grace policy ({note}).
                           </>
                         ) : (
                           <>
-                            Employee worked {totalHours} hrs (standard full shift is 8 hours). Shortfall: {(8 - totalHours).toFixed(2)} hrs.
+                            Employee worked <strong>{totalHours} hrs</strong> (required shift is {reqHrs} hrs; shortfall: <strong>{(reqHrs - totalHours).toFixed(2)} hrs</strong>). No Early Exit reason or automatic penalty was recorded — review and mark <strong>Half</strong> below if a 0.5-day cut applies.
                             {note && <span className="block mt-0.5 font-mono text-[10px] text-teal-600">Note: {note}</span>}
                           </>
                         )}
@@ -1017,6 +1130,47 @@ export default function AdminAttendance({
                       {totalHours !== null ? `${totalHours} hrs` : (editTarget.date === todayStr && emp.isCheckedIn ? calculateLiveHours(emp)?.text || 'In Progress' : (punchInTime ? 'Session Incomplete' : '0 hrs'))}
                     </span>
                   </div>
+
+                  {(() => {
+                    const hasForgotNote = (resolvedDay.combinedNote || '').toLowerCase().includes('forgot to punch out');
+                    const dayOt = (emp.overtimeRequests || []).find(o => o.workDate === editTarget.date);
+                    return (
+                      <>
+                        {hasForgotNote && (
+                          <div className="p-3 bg-teal-50/70 border border-teal-200 rounded-xl text-xs text-teal-900 font-medium">
+                            <strong>Late Checkout — Forgot to Punch Out:</strong> Employee checked out past shift buffer as <strong>Present (₹0 Overtime, No Verification Required)</strong>.
+                          </div>
+                        )}
+                        {dayOt && (
+                          <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-xl text-xs space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-indigo-900">
+                                Overtime Claim: {dayOt.claimedOtHours.toFixed(2)} hrs ({dayOt.reasonCategory})
+                              </span>
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                dayOt.status === 'approved'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : dayOt.status === 'rejected'
+                                    ? 'bg-rose-100 text-rose-800'
+                                    : 'bg-amber-100 text-amber-800'
+                              }`}>
+                                {dayOt.status}{dayOt.status === 'approved' && dayOt.approvedOtHours !== undefined ? ` (${dayOt.approvedOtHours.toFixed(2)}h)` : ''}
+                              </span>
+                            </div>
+                            {dayOt.reasonDetails && <p className="text-[11px] text-indigo-800">{dayOt.reasonDetails}</p>}
+                            {dayOt.adminNote && (
+                              <p className="text-[10px] font-mono text-indigo-700">Admin Note: {dayOt.adminNote}</p>
+                            )}
+                            {dayOt.status === 'approved' && (isAbsent || isLeave || isWeekoff) && (
+                              <p className="text-[10px] font-bold text-rose-700 pt-0.5">
+                                Note: Automatically excluded from Payroll payout because day status is {currentEffectiveStatus.toUpperCase()}.
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -1038,14 +1192,27 @@ export default function AdminAttendance({
                     </label>
                   </div>
                   <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                    {resolvedDay.dayRecords.map((sess, idx) => (
-                      <div key={sess.id || idx} className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded-xl border border-amber-100 text-[11px]">
+                    {resolvedDay.dayRecords.map((sess, idx) => {
+                      const isOrphanOut = !sess.checkInTime && Boolean(sess.checkOutTime);
+                      const isOpenNow = Boolean(sess.checkInTime && !sess.checkOutTime);
+                      return (
+                      <div key={sess.id || idx} className={`flex items-center justify-between bg-white px-2.5 py-1.5 rounded-xl border text-[11px] ${isOrphanOut ? 'border-rose-200 bg-rose-50/40' : 'border-amber-100'}`}>
                         <div>
                           <span className="font-bold text-slate-700">#{sess.sessionNumber ?? idx + 1}</span>
                           <span className="ml-2 uppercase font-bold text-teal-700">{sess.status}</span>
                           <span className="ml-2 font-mono text-slate-500">
                             {sess.checkInTime || '--:--'} → {sess.checkOutTime || '--:--'}
                           </span>
+                          {isOrphanOut && (
+                            <span className="ml-2 text-[9px] font-bold text-rose-600 bg-rose-100 px-1.5 py-0.5 rounded">
+                              Orphan Out-Only Row
+                            </span>
+                          )}
+                          {isOpenNow && (
+                            <span className="ml-2 text-[9px] font-bold text-teal-700 bg-teal-50 px-1.5 py-0.5 rounded">
+                              Open Session
+                            </span>
+                          )}
                         </div>
                         {onDeleteAttendanceRecord && sess.id && (
                           <button
@@ -1069,7 +1236,8 @@ export default function AdminAttendance({
                           </button>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1111,13 +1279,13 @@ export default function AdminAttendance({
                 </div>
 
                 {/* Status Selector Pills */}
-                <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   {(['present', 'absent', 'half-day', 'leave', 'weekoff', 'mispunch', 'holiday'] as AttendanceStatus[]).map(statusOption => (
                     <button
                       key={statusOption}
                       type="button"
                       onClick={() => setDraftStatus(statusOption)}
-                      className={`py-2 px-1 rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer border ${
+                      className={`py-2 px-2.5 rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer border whitespace-nowrap ${
                         draftStatus === statusOption
                           ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
                           : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'

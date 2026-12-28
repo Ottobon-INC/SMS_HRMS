@@ -1,9 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { Calendar, ChevronLeft, ChevronRight, CheckCircle, AlertTriangle, XCircle, Moon, FileWarning, List, LayoutGrid, Clock } from 'lucide-react';
-import { Language, AttendanceRecord, AttendanceStatus, LeaveRequest, MissedPunchRequest, DutyRosterShift, Employee } from '../types';
+import { Language, AttendanceRecord, AttendanceStatus, LeaveRequest, MissedPunchRequest, DutyRosterShift, OvertimeRequest, Employee } from '../types';
 import { translations } from '../translations';
 import { getIstDateStr } from '../lib/utils';
-import { resolveDayAttendance } from '../lib/utils/attendance-mispunch';
+import { resolveDayAttendance, resolveEffectiveShiftForDay } from '../lib/utils/attendance-mispunch';
 import { computeAttendanceStats } from '../lib/utils/attendance-stats';
 import { computeWorkedHours } from '../shared/utils/date-format';
 
@@ -13,6 +13,7 @@ interface AttendanceModuleProps {
   leaveRequests?: LeaveRequest[];
   missedPunchRequests?: MissedPunchRequest[];
   shifts?: DutyRosterShift[];
+  overtimeRequests?: OvertimeRequest[];
   joiningDate?: string;
   employeeId?: string;
   employeeName?: string;
@@ -24,6 +25,7 @@ export default function AttendanceModule({
   leaveRequests = [],
   missedPunchRequests = [],
   shifts = [],
+  overtimeRequests = [],
   joiningDate,
   employeeId,
   employeeName
@@ -347,6 +349,7 @@ export default function AttendanceModule({
               const isMispunchPenalty = Boolean(resolved?.isMispunch && resolved?.isHalfDayPenalty);
               const styleProps = getStatusStyles(activeStatus);
               const penaltyBorder = isMispunchPenalty ? 'ring-2 ring-amber-400' : '';
+              const dayOt = (overtimeRequests || []).find(o => o.workDate === row?.dateStr);
 
               const tooltipNote = resolved?.mispunchDiagnostics
                 ? `#${resolved.mispunchDiagnostics.occurrenceNumber} ${resolved.mispunchDiagnostics.isOverGrace ? '(0.5d Cut)' : '(Grace)'}: ${resolved.mispunchDiagnostics.causeTitle}`
@@ -359,9 +362,22 @@ export default function AttendanceModule({
                   key={`day-${cellValue}`}
                   className={`relative group aspect-square flex flex-col justify-between p-2 rounded-xl border transition-all duration-200 cursor-pointer ${styleProps.bg} ${penaltyBorder}`}
                 >
-                  <span className="font-mono text-xs font-bold leading-none">
-                    {cellValue}
-                  </span>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono text-xs font-bold leading-none">
+                      {cellValue}
+                    </span>
+                    {dayOt && (
+                      <span className={`text-[8px] font-black px-1 rounded ${
+                        dayOt.status === 'approved'
+                          ? 'bg-emerald-600 text-white'
+                          : dayOt.status === 'rejected'
+                            ? 'bg-rose-200 text-rose-800'
+                            : 'bg-indigo-600 text-white'
+                      }`}>
+                        OT
+                      </span>
+                    )}
+                  </div>
 
                   <div className="flex items-center justify-between gap-1">
                     {resolved?.isMispunch && (
@@ -381,6 +397,11 @@ export default function AttendanceModule({
                         {styleProps.label}
                         {resolved?.punchInTime ? ` (${resolved.punchInTime}${resolved.punchOutTime ? ` → ${resolved.punchOutTime}` : ''})` : ''}
                       </p>
+                      {dayOt && (
+                        <p className="text-indigo-300 font-bold mt-0.5">
+                          OT: +{(dayOt.approvedOtHours ?? dayOt.claimedOtHours).toFixed(2)}h ({dayOt.status})
+                        </p>
+                      )}
                       {tooltipNote && <p className="opacity-85 mt-0.5 max-w-[260px] truncate">{tooltipNote}</p>}
                     </div>
                   )}
@@ -408,14 +429,23 @@ export default function AttendanceModule({
                   if (resolved.status === 'blank' && dateStr > todayIstStr) return null;
                   const styleProps = getStatusStyles(resolved.status);
                   const shiftText = assignedShift
-                    ? `${assignedShift.shiftLabel} (${assignedShift.shiftStart.slice(0, 5)}–${assignedShift.shiftEnd.slice(0, 5)})`
-                    : (resolved.mispunchDiagnostics?.shiftLabelDisplay || 'Open Window (06:00–10:30)');
+                    ? `${assignedShift.shiftLabel} (${assignedShift.shiftStart.slice(0, 5)}–${assignedShift.shiftEnd.slice(0, 5)}${assignedShift.isOvernight ? ' +1' : ''})`
+                    : (resolved.mispunchDiagnostics?.shiftLabelDisplay || resolveEffectiveShiftForDay(assignedShift, resolved.punchInTime).shiftLabel);
+                  const eeDiag = resolved.earlyExitDiagnostics;
+                  const isEarlyExitGrace = Boolean(resolved.status === 'half-day' && eeDiag?.isGrace && !resolved.isHalfDayPenalty);
                   const detailText = resolved.mispunchDiagnostics
-                    ? `#${resolved.mispunchDiagnostics.occurrenceNumber} of ${resolved.mispunchDiagnostics.monthlyTotal} (${resolved.mispunchDiagnostics.isOverGrace ? '0.5d Cut' : 'Grace'}): ${resolved.mispunchDiagnostics.causeTitle}`
+                    ? `#${resolved.mispunchDiagnostics.occurrenceNumber} of ${resolved.mispunchDiagnostics.monthlyTotal} (${resolved.mispunchDiagnostics.isOverGrace ? '0.5d Cut' : 'Grace — ₹0 Cut'}): ${resolved.mispunchDiagnostics.causeTitle}`
                     : resolved.leaveReq
                       ? `Leave: ${resolved.leaveReq.type.toUpperCase()} (${resolved.leaveReq.reason || 'Approved'})`
-                      : resolved.combinedNote || (resolved.status === 'absent' ? 'No punch or approved leave' : 'Regular shift');
+                      : isEarlyExitGrace && eeDiag
+                        ? `Early Exit #${eeDiag.occurrenceNumber} of ${eeDiag.monthlyTotal} Grace (₹0 Cut): ${workedHrs !== null ? workedHrs.toFixed(2) : 0}h / ${eeDiag.requiredHours}h`
+                        : resolved.status === 'half-day' && eeDiag
+                          ? `Early Exit #${eeDiag.occurrenceNumber} of ${eeDiag.monthlyTotal}: ${workedHrs !== null ? workedHrs.toFixed(2) : 0}h / ${eeDiag.requiredHours}h (0.5d Cut)`
+                          : resolved.status === 'half-day'
+                            ? (resolved.combinedNote || `Incomplete Shift: ${workedHrs !== null ? workedHrs.toFixed(2) : 0}h / ${resolved.requiredHours}h (0.5d Cut)`)
+                            : resolved.combinedNote || (resolved.status === 'absent' ? 'No punch or approved leave (2d Cut)' : 'Regular shift');
 
+                  const dayOt = (overtimeRequests || []).find(o => o.workDate === dateStr);
                   return (
                     <tr key={dateStr} className="hover:bg-slate-50/70">
                       <td className="p-3 font-mono font-bold text-slate-700 whitespace-nowrap">{dateStr}</td>
@@ -431,11 +461,30 @@ export default function AttendanceModule({
                         <span className="line-clamp-2">{detailText}</span>
                       </td>
                       <td className="p-3 whitespace-nowrap">
-                        <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${styleProps.badge} ${resolved.isMispunch && resolved.isHalfDayPenalty ? 'ring-1 ring-amber-400' : ''}`}>
-                          {resolved.isMispunch
-                            ? `Mispunch #${resolved.mispunchDiagnostics?.occurrenceNumber || ''}${resolved.isHalfDayPenalty ? ' (0.5d Cut)' : ' (Grace)'}`
-                            : styleProps.label}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${styleProps.badge} ${resolved.isMispunch && resolved.isHalfDayPenalty ? 'ring-1 ring-amber-400' : isEarlyExitGrace ? 'ring-1 ring-emerald-400' : ''}`}>
+                            {resolved.isMispunch
+                              ? `Mispunch #${resolved.mispunchDiagnostics?.occurrenceNumber || ''}${resolved.isHalfDayPenalty ? ' (0.5d Cut)' : ' (Grace ₹0)'}`
+                              : isEarlyExitGrace && eeDiag
+                                ? `Half-Day #${eeDiag.occurrenceNumber} (Grace ₹0)`
+                                : resolved.status === 'half-day' && eeDiag
+                                  ? `Half-Day #${eeDiag.occurrenceNumber} (0.5d Cut)`
+                                  : resolved.status === 'half-day'
+                                    ? 'Half-Day (0.5d Cut)'
+                                    : styleProps.label}
+                          </span>
+                          {dayOt && (
+                            <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                              dayOt.status === 'approved'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : dayOt.status === 'rejected'
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                            }`}>
+                              OT +{(dayOt.approvedOtHours ?? dayOt.claimedOtHours).toFixed(2)}h ({dayOt.status})
+                            </span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

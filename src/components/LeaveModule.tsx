@@ -2,6 +2,12 @@ import React, { useState } from 'react';
 import { CalendarDays, Send, ShieldAlert, CheckCircle, XCircle, Clock, ToggleLeft, ToggleRight, UserCheck, Trash2, AlertTriangle, Coffee } from 'lucide-react';
 import { Language, LeaveType, LeaveRequest, LeaveBalance, MonthlyLeaveQuota } from '../types';
 import { translations } from '../translations';
+import {
+  getIstDateStr,
+  getNextIstDateStr,
+  getPreviousIstDateStr,
+  isValidAdvanceWeekOffDate,
+} from '../shared/utils/date-format';
 
 interface LeaveModuleProps {
   language: Language;
@@ -111,6 +117,10 @@ export default function LeaveModule({
   const [successMsg, setSuccessMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const todayIstStr = getIstDateStr();
+  const yesterdayIstStr = getPreviousIstDateStr(todayIstStr);
+  const tomorrowIstStr = getNextIstDateStr(todayIstStr);
+
   // Automatically keep leaveType aligned with available options
   React.useEffect(() => {
     const isCurrentValid = availableLeaveOptions.some(opt => opt.type === leaveType);
@@ -184,15 +194,18 @@ export default function LeaveModule({
       return;
     }
 
-    // Date bounds: allow today, future dates, or retroactive application from yesterday (within 24 hours)
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const yesterday = new Date(today);
-    yesterday.setDate(yesterday.getDate() - 1);
-    const selectedFrom = new Date(fromDate);
-    selectedFrom.setHours(0, 0, 0, 0);
-
-    if (selectedFrom < yesterday) {
+    // Date bounds: Week Off must be applied strictly before the Week Off date (tomorrow or later);
+    // regular leaves allow today, future dates, or retroactive application from yesterday (IST).
+    if (leaveType === 'weekoff') {
+      if (!isValidAdvanceWeekOffDate(fromDate, todayIstStr)) {
+        setErrorMsg(
+          language === 'te'
+            ? 'వారం సెలవు (Week Off) కనీసం ఒక రోజు ముందుగానే దరఖాస్తు చేయాలి (రేపటి తేదీ నుండి మాత్రమే అనుమతి). గడిచిన లేదా ఈరోజు తేదీలకు Week Off వర్తించదు.'
+            : 'Week Off must be applied before the Week Off date (tomorrow or later). Past or already-started dates cannot be applied as Week Off.'
+        );
+        return;
+      }
+    } else if (fromDate < yesterdayIstStr) {
       setErrorMsg(
         language === 'te'
           ? 'గత తేదీలకు సెలవు దరఖాస్తు చేయలేరు (గరిష్టంగా నిన్నటి తేదీ నుండి మాత్రమే అనుమతించబడుతుంది).'
@@ -682,7 +695,15 @@ export default function LeaveModule({
                 <select
                   id="leave-type-select"
                   value={leaveType}
-                  onChange={(e) => setLeaveType(e.target.value as LeaveType)}
+                  onChange={(e) => {
+                    const nextType = e.target.value as LeaveType;
+                    setLeaveType(nextType);
+                    setErrorMsg('');
+                    if (nextType === 'weekoff' && fromDate && !isValidAdvanceWeekOffDate(fromDate, todayIstStr)) {
+                      setFromDate('');
+                      setToDate('');
+                    }
+                  }}
                   className="w-full border border-slate-200 bg-slate-50 hover:bg-slate-100/50 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600 font-medium transition-all"
                 >
                   {availableLeaveOptions.map(opt => (
@@ -701,6 +722,7 @@ export default function LeaveModule({
                   <input
                     id="leave-from-date"
                     type="date"
+                    min={leaveType === 'weekoff' ? tomorrowIstStr : yesterdayIstStr}
                     value={fromDate}
                     onChange={(e) => setFromDate(e.target.value)}
                     className="w-full border border-slate-200 bg-slate-50 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600 font-mono transition-all"
@@ -713,12 +735,20 @@ export default function LeaveModule({
                   <input
                     id="leave-to-date"
                     type="date"
+                    min={leaveType === 'weekoff' ? (fromDate && fromDate > tomorrowIstStr ? fromDate : tomorrowIstStr) : (fromDate || yesterdayIstStr)}
                     value={toDate}
                     onChange={(e) => setToDate(e.target.value)}
                     className="w-full border border-slate-200 bg-slate-50 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600 font-mono transition-all"
                   />
                 </div>
               </div>
+              {leaveType === 'weekoff' && (
+                <p className="text-[11px] font-semibold text-teal-700 bg-teal-50/80 border border-teal-200/70 rounded-xl px-3 py-2">
+                  {language === 'te'
+                    ? `గమనిక: వారం సెలవు (Week Off) కనీసం ఒక రోజు ముందుగా దరఖాస్తు చేయాలి (రేపటి నుండి: ${tomorrowIstStr}).`
+                    : `Advance Notice Required: Week Off must be applied before the Week Off date (earliest selectable: ${tomorrowIstStr}).`}
+                </p>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1.5">
@@ -741,7 +771,7 @@ export default function LeaveModule({
                   Leave Policy Highlights
                 </p>
                 <p className="text-amber-700 leading-relaxed">
-                  • <strong>Week Off (WO):</strong> 3/month (Women), 2/month (Men) — No salary deduction.<br />
+                  • <strong>Week Off (WO):</strong> Must be applied before the Week Off date (tomorrow or later; past dates not allowed). 3/month (Women), 2/month (Men) — No salary deduction.<br />
                   • <strong>Regular Leave (CL/SL):</strong> Max 3 consecutive days. 1/month credited after 1 yr tenure.<br />
                   • <strong>Maternity Leave:</strong> Up to 90 days (Without Pay / Unpaid).<br />
                   • <strong>Anti-Spam:</strong> Re-applying for the same date requires cancelling your pending application first.<br />

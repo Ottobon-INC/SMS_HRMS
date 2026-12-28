@@ -306,8 +306,14 @@ export async function approveMissedPunchRequest(
 
     const allRows = dayRows || [];
     const anyCheckIn = allRows.find(r => r.check_in_time)?.check_in_time || null;
-    const targetSessions = allRows.filter(r => r.check_out_time === null);
-    const sessionsToUpdate = targetSessions.length > 0 ? targetSessions : allRows.slice(-1);
+    const validOpenSessions = allRows.filter(r => Boolean(r.check_in_time) && r.check_out_time === null);
+    const validClosedSessions = allRows.filter(r => Boolean(r.check_in_time) && r.check_out_time !== null);
+    const orphanOutIds = allRows.filter(r => !r.check_in_time && Boolean(r.check_out_time)).map(r => r.id);
+    const sessionsToUpdate = validOpenSessions.length > 0
+      ? [validOpenSessions[validOpenSessions.length - 1]]
+      : validClosedSessions.length > 0
+        ? [validClosedSessions[validClosedSessions.length - 1]]
+        : allRows.slice(-1);
 
     const resolveOutTime = (): string => {
       if (options?.correctionTime) {
@@ -335,6 +341,12 @@ export async function approveMissedPunchRequest(
           .update(updatePayload)
           .eq('id', session.id);
         if (updateErr) throw updateErr;
+      }
+      if (orphanOutIds.length > 0 && validOpenSessions.length + validClosedSessions.length > 0) {
+        const removableIds = orphanOutIds.filter(id => !sessionsToUpdate.some(s => s.id === id));
+        if (removableIds.length > 0) {
+          await supabase.from(DB_TABLES.ATTENDANCE).delete().in('id', removableIds);
+        }
       }
     } else {
       const { error: insertErr } = await supabase

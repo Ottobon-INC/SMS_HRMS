@@ -6,7 +6,13 @@ import type {
   LeaveRequest,
   MissedPunchRequest
 } from '../../types';
-import { computeWorkedHours } from '../../shared/utils/date-format';
+import {
+  computeWorkedHours,
+  evaluateEarlyExitPolicy,
+  getIstDateStr,
+  getIstEpochMs,
+  getRequiredShiftHours,
+} from '../../shared/utils/date-format';
 
 export interface MispunchDiagnostics {
   occurrenceNumber: number; // 1-based rank in month (#1, #2, #3...)
@@ -34,6 +40,17 @@ export function calculateMissedPunchPenaltyHalfDays(missedPunchCount: number): n
   return 1 + (missedPunchCount - 5); // #6+ cut 0.5d each
 }
 
+export interface EarlyExitDiagnostics {
+  occurrenceNumber: number;
+  monthlyTotal: number;
+  isGrace: boolean;
+  isOverGrace: boolean;
+  isExplicitHalfDay: boolean;
+  isUnderHalfShift: boolean;
+  requiredHours: number;
+  reason?: string;
+}
+
 export interface ResolvedDayAttendance {
   status: AttendanceStatus | 'blank';
   isMispunch: boolean;
@@ -51,7 +68,11 @@ export interface ResolvedDayAttendance {
   punchInTime: string | null;
   punchOutTime: string | null;
   totalHours: number | null;
+  requiredHours: number;
+  hasOpenSession: boolean;
+  hasOrphanOutRow: boolean;
   mispunchDiagnostics: MispunchDiagnostics | null;
+  earlyExitDiagnostics: EarlyExitDiagnostics | null;
 }
 
 export function hasMispunchMarker(note?: string | null): boolean {
@@ -109,7 +130,11 @@ export function pickAuthoritativeRecord(recs: AttendanceRecord[]): AttendanceRec
 /**
  * Returns sorted list of unique YYYY-MM-DD dates in `monthStr` where `emp` had a valid mispunch event.
  */
-export function getMonthlyMispunchDates(emp: Employee, monthStr: string): string[] {
+export function getMonthlyMispunchDates(
+  emp: Employee,
+  monthStr: string,
+  todayStr: string = getIstDateStr()
+): string[] {
   const dateSet = new Set<string>();
 
   // Helper: check if a date is Leave, Weekoff, or Absent (or overridden to non-mispunch by Admin)
@@ -155,6 +180,28 @@ export function getMonthlyMispunchDates(emp: Employee, monthStr: string): string
     }
   });
 
+  // Also include past unclosed check-ins (> 18h old without checkout) as mispunch events
+  const nowMs = Date.now();
+  const byDate = new Map<string, AttendanceRecord[]>();
+  (emp.attendanceRecords || []).forEach(r => {
+    if (!r.date || !r.date.startsWith(monthStr) || r.date >= todayStr) return;
+    const arr = byDate.get(r.date) || [];
+    arr.push(r);
+    byDate.set(r.date, arr);
+  });
+  byDate.forEach((dayRecs, dStr) => {
+    if (isExcludedDate(dStr) || dateSet.has(dStr)) return;
+    const hasCompleted = dayRecs.some(r => Boolean(r.checkInTime && r.checkOutTime));
+    const openRec = dayRecs.find(r => Boolean(r.checkInTime && !r.checkOutTime));
+    if (!hasCompleted && openRec?.checkInTime) {
+      const startMs = getIstEpochMs(dStr, openRec.checkInTime);
+      const elapsedHrs = startMs !== null ? (nowMs - startMs) / 3600000 : 24;
+      if (elapsedHrs >= 18) {
+        dateSet.add(dStr);
+      }
+    }
+  });
+
   (emp.checkInLogs || []).forEach(l => {
     if (!l.date || !l.date.startsWith(monthStr)) return;
     if (isExcludedDate(l.date)) return;
@@ -166,6 +213,54 @@ export function getMonthlyMispunchDates(emp: Employee, monthStr: string): string
   return Array.from(dateSet).sort();
 }
 
+/**
+ * Returns sorted list of unique YYYY-MM-DD dates in `monthStr` where `emp` had a short-hour / Early Exit day
+ * (non-leave, non-weekoff, non-absent, non-mispunch, non-admin-override).
+ */
+export function getMonthlyEarlyExitDates(
+  emp: Employee,
+  monthStr: string,
+  todayStr: string = getIstDateStr()
+): string[] {
+  const mispunchDates = new Set(getMonthlyMispunchDates(emp, monthStr, todayStr));
+  const byDate = new Map<string, AttendanceRecord[]>();
+  (emp.attendanceRecords || []).forEach(r => {
+    if (!r.date || !r.date.startsWith(monthStr)) return;
+    const arr = byDate.get(r.date) || [];
+    arr.push(r);
+    byDate.set(r.date, arr);
+  });
+
+  const earlyDates: string[] = [];
+  byDate.forEach((recs, dStr) => {
+    if (mispunchDates.has(dStr)) return;
+    const leave = (emp.leaveRequests || []).find(
+      r => (r.status || '').toLowerCase() === 'approved' && r.fromDate <= dStr && r.toDate >= dStr
+    );
+    if (leave) return;
+    const rosterShift = (emp.shifts || []).find(s => s.shiftDate === dStr);
+    if (rosterShift && (rosterShift.shiftLabel === 'Off' || rosterShift.shiftLabel?.toLowerCase().includes('off'))) {
+      return;
+    }
+    const auth = pickAuthoritativeRecord(recs);
+    const st = (auth?.status || '').toLowerCase();
+    if (auth?.isAdminOverride || st === 'leave' || st === 'weekoff' || st === 'absent' || st === 'holiday' || st === 'mispunch') {
+      return;
+    }
+    const completed = recs.filter(r => Boolean(r.checkInTime && r.checkOutTime));
+    const hasOpen = recs.some(r => Boolean(r.checkInTime && !r.checkOutTime));
+    if (hasOpen || completed.length === 0) return;
+
+    const sumHrs = parseFloat(completed.reduce((acc, r) => acc + (computeWorkedHours(r.checkInTime, r.checkOutTime) || 0), 0).toFixed(2));
+    const reqHrs = getRequiredShiftHours(rosterShift);
+    if (sumHrs < reqHrs - 0.2) {
+      earlyDates.push(dStr);
+    }
+  });
+
+  return earlyDates.sort();
+}
+
 function toMins(hhmm?: string | null): number | null {
   if (!hhmm) return null;
   const parts = hhmm.split(':').map(Number);
@@ -173,7 +268,7 @@ function toMins(hhmm?: string | null): number | null {
   return parts[0] * 60 + parts[1];
 }
 
-function resolveEffectiveShiftForDay(
+export function resolveEffectiveShiftForDay(
   assignedShift: { shiftLabel?: string; shiftStart?: string; shiftEnd?: string } | undefined,
   punchInTime: string | null
 ): { shiftLabel: string; shiftStart: string; shiftEnd: string; isUnassignedWindow: boolean } {
@@ -186,7 +281,7 @@ function resolveEffectiveShiftForDay(
     };
   }
 
-  // Unassigned Day: use the open 06:00–10:30 snapped slot if punched in within open morning window
+  // Unassigned Day: use the open 06:00–10:30 snapped slot, Afternoon (13:00–21:00), or Night (20:00–04:00)
   const inMins = toMins(punchInTime);
   if (inMins !== null) {
     if (inMins >= 6 * 60 && inMins <= 10 * 60 + 30) {
@@ -201,11 +296,17 @@ function resolveEffectiveShiftForDay(
         isUnassignedWindow: true
       };
     }
-    if (inMins >= 12 * 60 + 30 && inMins <= 13 * 60 + 30) {
-      return { shiftLabel: 'Open Window Slot (13:00–21:00)', shiftStart: '13:00', shiftEnd: '21:00', isUnassignedWindow: true };
+    if (inMins >= 13 * 60 && inMins <= 13 * 60 + 30) {
+      return { shiftLabel: 'Afternoon Shift (13:00–21:00)', shiftStart: '13:00', shiftEnd: '21:00', isUnassignedWindow: true };
     }
-    if (inMins >= 19 * 60 + 30 && inMins <= 20 * 60 + 30) {
-      return { shiftLabel: 'Open Window Slot (20:00–04:00)', shiftStart: '20:00', shiftEnd: '04:00', isUnassignedWindow: true };
+    if (inMins > 13 * 60 + 30 && inMins < 19 * 60 + 30) {
+      return { shiftLabel: 'Afternoon Shift (13:00–21:00)', shiftStart: '13:00', shiftEnd: '21:00', isUnassignedWindow: true };
+    }
+    if (inMins >= 20 * 60 && inMins <= 20 * 60 + 30) {
+      return { shiftLabel: 'Night Shift (20:00–04:00)', shiftStart: '20:00', shiftEnd: '04:00', isUnassignedWindow: true };
+    }
+    if (inMins > 19 * 60 + 30) {
+      return { shiftLabel: 'Night Shift (20:00–04:00)', shiftStart: '20:00', shiftEnd: '04:00', isUnassignedWindow: true };
     }
   }
 
@@ -228,7 +329,7 @@ function buildMispunchDiagnostics(
   recStatus: string
 ): MispunchDiagnostics {
   const monthStr = dayStr.slice(0, 7);
-  const allMonthDates = getMonthlyMispunchDates(emp, monthStr);
+  const allMonthDates = getMonthlyMispunchDates(emp, monthStr, getIstDateStr());
   const idx = allMonthDates.indexOf(dayStr);
   const occurrenceNumber = idx >= 0 ? idx + 1 : 1;
   const monthlyTotal = Math.max(allMonthDates.length, occurrenceNumber);
@@ -246,15 +347,28 @@ function buildMispunchDiagnostics(
   const shiftStartMins = toMins(shiftStart);
   let arrivalDiffText = '';
   if (inMins !== null && shiftStartMins !== null) {
-    if (isUnassignedWindow && inMins >= 6 * 60 && inMins <= 10 * 60 + 30) {
-      const diff = inMins - shiftStartMins;
-      arrivalDiffText = diff >= 0
-        ? `within 06:00–10:30 open window (${shiftStart} slot)`
-        : `${Math.abs(diff)} mins before ${shiftStart} slot`;
-    } else if (isUnassignedWindow) {
-      arrivalDiffText = `outside 06:00–10:30 open window`;
+    if (isUnassignedWindow) {
+      if (inMins >= 6 * 60 && inMins <= 10 * 60 + 30) {
+        const diff = inMins - shiftStartMins;
+        arrivalDiffText = diff >= 0
+          ? `within 06:00–10:30 open window (${shiftStart} slot)`
+          : `${Math.abs(diff)} mins before ${shiftStart} slot`;
+      } else if (inMins >= 13 * 60 && inMins <= 13 * 60 + 30) {
+        arrivalDiffText = `on time within 13:00–13:30 Afternoon window`;
+      } else if (inMins > 13 * 60 + 30 && inMins < 19 * 60 + 30) {
+        arrivalDiffText = `${inMins - (13 * 60 + 30)} mins past 13:30 Afternoon cutoff`;
+      } else if (inMins >= 20 * 60 && inMins <= 20 * 60 + 30) {
+        arrivalDiffText = `on time within 20:00–20:30 Night window`;
+      } else if (inMins > 20 * 60 + 30) {
+        arrivalDiffText = `${inMins - (20 * 60 + 30)} mins past 20:30 Night cutoff`;
+      } else if (inMins > 10 * 60 + 30 && inMins < 13 * 60) {
+        arrivalDiffText = `${inMins - (10 * 60 + 30)} mins past 10:30 Morning cutoff`;
+      } else {
+        arrivalDiffText = `outside unassigned punch-in windows`;
+      }
     } else {
-      const diff = inMins - shiftStartMins;
+      const rawDiff = inMins - shiftStartMins;
+      const diff = Math.abs(rawDiff) > 720 ? (rawDiff > 0 ? rawDiff - 1440 : rawDiff + 1440) : rawDiff;
       if (diff > 30) {
         arrivalDiffText = `${diff} mins late (past 30-min buffer after ${shiftStart})`;
       } else if (diff > 0) {
@@ -373,25 +487,42 @@ export function resolveDayAttendance(
   );
 
   const rec = pickAuthoritativeRecord(recs);
+  const completedRows = recs.filter(r => Boolean(r.checkInTime && r.checkOutTime));
+  const openRows = recs.filter(r => Boolean(r.checkInTime && !r.checkOutTime));
+  const orphanOutRows = recs.filter(r => Boolean(!r.checkInTime && r.checkOutTime));
+  const hasOpenSession = openRows.length > 0;
+  const hasOrphanOutRow = orphanOutRows.length > 0;
+
   const log =
-    (rec?.id ? logs.find(l => l.id === rec.id) : undefined) ||
+    (rec?.id && rec.checkInTime ? logs.find(l => l.id === rec.id) : undefined) ||
     logs.find(l => Boolean(l.checkInTime && l.checkOutTime)) ||
     logs.find(l => Boolean(l.checkInTime)) ||
     logs[logs.length - 1];
 
+  // Never pair checkIn from one session row with an orphan checkout from another row
   const punchInTime =
     rec?.checkInTime ||
-    recs.find(r => Boolean(r.checkInTime))?.checkInTime ||
+    completedRows[0]?.checkInTime ||
+    openRows[0]?.checkInTime ||
     log?.checkInTime ||
-    logs.find(l => Boolean(l.checkInTime))?.checkInTime ||
     null;
+
   const punchOutTime =
-    rec?.checkOutTime ||
-    recs.find(r => Boolean(r.checkOutTime))?.checkOutTime ||
-    log?.checkOutTime ||
-    logs.find(l => Boolean(l.checkOutTime))?.checkOutTime ||
-    null;
-  const totalHours = computeWorkedHours(punchInTime, punchOutTime) ?? log?.totalHours ?? null;
+    (rec?.checkInTime && rec?.checkOutTime ? rec.checkOutTime : null) ||
+    completedRows[completedRows.length - 1]?.checkOutTime ||
+    (!hasOpenSession && !punchInTime ? (orphanOutRows[0]?.checkOutTime || rec?.checkOutTime || null) : null);
+
+  let totalHours: number | null = null;
+  if (completedRows.length > 0) {
+    const sumHrs = completedRows.reduce((acc, r) => acc + (computeWorkedHours(r.checkInTime, r.checkOutTime) || 0), 0);
+    totalHours = parseFloat(sumHrs.toFixed(2));
+  } else if (rec?.checkInTime && rec?.checkOutTime) {
+    totalHours = computeWorkedHours(rec.checkInTime, rec.checkOutTime);
+  } else if (!hasOpenSession && log?.checkInTime && log?.checkOutTime) {
+    totalHours = computeWorkedHours(log.checkInTime, log.checkOutTime) ?? log.totalHours ?? null;
+  }
+
+  const requiredHours = getRequiredShiftHours(rosterShift);
 
   const noteSet = new Set<string>();
   recs.forEach(r => {
@@ -414,7 +545,7 @@ export function resolveDayAttendance(
     const isHalfPenalty = recStatus === 'half-day' && isHalfDayPenaltyNote(combinedNote);
     const isFullWorked =
       recStatus === 'present' &&
-      Boolean(punchInTime && punchOutTime && totalHours !== null && totalHours >= 7.8);
+      Boolean(punchInTime && punchOutTime && totalHours !== null && totalHours >= requiredHours - 0.2);
 
     return {
       status: recStatus,
@@ -433,7 +564,11 @@ export function resolveDayAttendance(
       punchInTime,
       punchOutTime,
       totalHours,
-      mispunchDiagnostics: diagnostics
+      requiredHours,
+      hasOpenSession,
+      hasOrphanOutRow,
+      mispunchDiagnostics: diagnostics,
+      earlyExitDiagnostics: null
     };
   }
 
@@ -450,14 +585,25 @@ export function resolveDayAttendance(
     recs.some(r => hasMispunchMarker(r.punchNote) && Boolean(r.checkInTime || (r.status || '').toLowerCase() === 'mispunch' || (r.status || '').toLowerCase() === 'half-day')) ||
     logs.some(l => hasMispunchMarker(l.punchNote));
 
+  const isPastUnclosed = Boolean(
+    isPastDay &&
+    hasOpenSession &&
+    completedRows.length === 0 &&
+    punchInTime &&
+    (() => {
+      const startMs = getIstEpochMs(dayStr, punchInTime);
+      return startMs === null || (Date.now() - startMs) / 3600000 >= 18;
+    })()
+  );
+
   const isMispunch =
     !isLeave &&
     !isWeekoff &&
     !isAbsentExplicit &&
-    (recStatus === 'mispunch' || validMissedOnDay.length > 0 || noteMispunch);
+    (recStatus === 'mispunch' || validMissedOnDay.length > 0 || noteMispunch || isPastUnclosed);
 
   const diagnostics = isMispunch
-    ? buildMispunchDiagnostics(emp, dayStr, punchInTime, punchOutTime, combinedNote, validMissedOnDay, log, recStatus)
+    ? buildMispunchDiagnostics(emp, dayStr, punchInTime, punchOutTime, combinedNote || (isPastUnclosed ? 'Auto-detected: missed punch-out on past shift' : ''), validMissedOnDay, log, recStatus)
     : null;
 
   const hasPenaltyMarker = isHalfDayPenaltyNote(combinedNote) ||
@@ -466,12 +612,49 @@ export function resolveDayAttendance(
   const isFullDayWorked = Boolean(
     punchInTime &&
     punchOutTime &&
+    !(isToday && hasOpenSession && (totalHours === null || totalHours < requiredHours - 0.2)) &&
     totalHours !== null &&
-    totalHours >= 7.8 &&
+    totalHours >= requiredHours - 0.2 &&
     !leaveReq &&
     !isMispunch &&
     !hasPenaltyMarker
   );
+
+  // Check completed short-hour shifts (< requiredHours - 0.2) under company 2-Cycle Early Exit policy
+  const isCompletedShortShift = Boolean(
+    !isLeave &&
+    !isWeekoff &&
+    !isAbsentExplicit &&
+    !isMispunch &&
+    !hasOpenSession &&
+    totalHours !== null &&
+    totalHours < requiredHours - 0.2
+  );
+
+  let earlyExitDiagnostics: EarlyExitDiagnostics | null = null;
+  if (isCompletedShortShift && totalHours !== null) {
+    const allEarlyDates = getMonthlyEarlyExitDates(emp, dayStr.slice(0, 7), todayStr);
+    const idx = allEarlyDates.indexOf(dayStr);
+    const occurrenceNumber = idx >= 0 ? idx + 1 : 1;
+    const monthlyTotal = Math.max(allEarlyDates.length, occurrenceNumber);
+    const isExplicitHalfDay = recStatus === 'half-day';
+    const isUnderHalfShift = totalHours < 4.0;
+    const isOverGrace = isExplicitHalfDay || isUnderHalfShift || isMispunchPenaltyOccurrence(occurrenceNumber);
+    const earlyMatch = combinedNote.match(/\[Early Exit #?\d*:\s*(.*?)\]/i);
+    earlyExitDiagnostics = {
+      occurrenceNumber,
+      monthlyTotal,
+      isGrace: !isOverGrace,
+      isOverGrace,
+      isExplicitHalfDay,
+      isUnderHalfShift,
+      requiredHours,
+      reason: earlyMatch ? earlyMatch[1]?.trim() : undefined,
+    };
+  }
+
+  const isEarlyExitGrace = Boolean(earlyExitDiagnostics?.isGrace);
+  const isShortShiftHalfDay = Boolean(earlyExitDiagnostics?.isOverGrace);
 
   // Policy (2 Cycles of 3): #1, #2 Grace -> #3 Half-Day Cut -> #4, #5 Grace -> #6+ Half-Day Cut
   const isHalfDayPenalty = isMispunch
@@ -479,7 +662,7 @@ export function resolveDayAttendance(
     : !isLeave &&
       !isWeekoff &&
       !isAbsentExplicit &&
-      (recStatus === 'half-day' || hasPenaltyMarker) &&
+      (recStatus === 'half-day' || hasPenaltyMarker || isShortShiftHalfDay) &&
       !isFullDayWorked;
 
   let status: AttendanceStatus | 'blank' = 'blank';
@@ -491,6 +674,13 @@ export function resolveDayAttendance(
     status = 'absent';
   } else if (isMispunch) {
     status = 'mispunch';
+  } else if (recStatus === 'half-day' && !isFullDayWorked) {
+    // Always preserve explicit Half-day records in DB (amber H) unless full shift worked
+    status = 'half-day';
+  } else if (isCompletedShortShift) {
+    // Show ALL Early Exit / short-hour shifts visually as amber Half-Day ('half-day' -> H) so Admin sees why,
+    // while #1/#2/#4/#5 Grace keeps isHalfDayPenalty = false (full 1.0 Present credit, ₹0 pay cut)
+    status = 'half-day';
   } else if (rec && rec.status) {
     status = isFullDayWorked ? 'present' : (recStatus || 'present');
   } else if (log && log.checkInTime) {
@@ -518,6 +708,10 @@ export function resolveDayAttendance(
     punchInTime,
     punchOutTime,
     totalHours,
-    mispunchDiagnostics: diagnostics
+    requiredHours,
+    hasOpenSession,
+    hasOrphanOutRow,
+    mispunchDiagnostics: diagnostics,
+    earlyExitDiagnostics
   };
 }

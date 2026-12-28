@@ -37,7 +37,11 @@ export default function AdminSettings({ language }: AdminSettingsProps) {
           await upsertPayrollConfig('payroll_tiers_json', 0, JSON.stringify(value));
           continue;
         }
-        
+        if (key === 'overtime_effective_month') {
+          await upsertPayrollConfig('overtime_effective_month', 0, String(value || '2027-01'));
+          continue;
+        }
+
         let label = '';
         switch (key) {
           case 'pf_percent': label = 'PF % of Basic'; break;
@@ -45,6 +49,8 @@ export default function AdminSettings({ language }: AdminSettingsProps) {
           case 'hra_fixed': label = 'Legacy HRA'; break;
           case 'medical_allowance': label = 'Legacy Medical'; break;
           case 'conveyance_allowance': label = 'Legacy Conveyance'; break;
+          case 'overtime_multiplier': label = 'Overtime Pay Multiplier'; break;
+          case 'overtime_grace_minutes': label = 'Overtime Buffer Minutes'; break;
         }
         if (typeof value === 'number') {
           await upsertPayrollConfig(key, value, label);
@@ -267,6 +273,58 @@ export default function AdminSettings({ language }: AdminSettingsProps) {
                     value={config.professional_tax || ''}
                     onChange={(e) => handleChange('professional_tax', e.target.value)}
                     className="w-full pl-8 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500/10 text-slate-700"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Overtime Policy Configuration */}
+            <div className="mt-8 pt-6 border-t border-slate-100 space-y-4">
+              <div>
+                <h4 className="text-xs font-black uppercase tracking-wider text-indigo-700">
+                  {language === 'te' ? 'ఓవర్‌టైమ్ (OT) పాలసీ సెట్టింగ్‌లు' : 'Overtime Policy Configuration'}
+                </h4>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Hourly OT Rate = Basic Salary ÷ Days in Month (28–31) ÷ 8 × Multiplier. Active starting from the selected effective month.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                    Effective Start Month
+                  </label>
+                  <input
+                    type="month"
+                    value={config.overtime_effective_month || '2027-01'}
+                    onChange={(e) => setConfig({ ...config, overtime_effective_month: e.target.value })}
+                    className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-700"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                    Post-Shift Smooth Buffer (Mins)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="120"
+                    value={config.overtime_grace_minutes ?? 30}
+                    onChange={(e) => handleChange('overtime_grace_minutes', e.target.value)}
+                    className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-700"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                    OT Pay Multiplier (e.g. 1.0x)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0.5"
+                    max="3"
+                    value={config.overtime_multiplier ?? 1.0}
+                    onChange={(e) => handleChange('overtime_multiplier', e.target.value)}
+                    className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-700"
                   />
                 </div>
               </div>

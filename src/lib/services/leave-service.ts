@@ -2,6 +2,12 @@ import { supabase } from '../supabase-client';
 import { DB_TABLES } from '../../core/database.tables';
 import { LeaveRequest, LeaveType } from '../../types';
 import {
+  getIstDateStr,
+  getIstMonthStr,
+  getPreviousIstDateStr,
+  isValidAdvanceWeekOffDate,
+} from '../../shared/utils/date-format';
+import {
   buildLeaveAnnouncementText,
   buildLeaveNoticeTag,
   GROUP_ALL_CHANNEL_NAME,
@@ -15,6 +21,16 @@ export interface LeaveApproverInfo {
 
 const inFlightLeaveKeys = new Set<string>();
 
+function toUtcDayEpochMs(dateStr: string): number {
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  return Date.UTC(y || 1970, (m || 1) - 1, d || 1);
+}
+
+function getInclusiveDayCount(fromDate: string, toDate: string): number {
+  const diffMs = toUtcDayEpochMs(toDate) - toUtcDayEpochMs(fromDate);
+  return Math.floor(diffMs / 86400000) + 1;
+}
+
 export async function submitLeaveRequest(empId: string, leave: Omit<LeaveRequest, 'id'>): Promise<void> {
   const flightKey = `${empId}_${leave.fromDate}_${leave.toDate}`;
   if (inFlightLeaveKeys.has(flightKey)) {
@@ -22,23 +38,45 @@ export async function submitLeaveRequest(empId: string, leave: Omit<LeaveRequest
   }
   inFlightLeaveKeys.add(flightKey);
   try {
-    const from = new Date(leave.fromDate);
-    const to = new Date(leave.toDate);
-    const diffDays = Math.ceil((to.getTime() - from.getTime()) / (1000 * 3600 * 24)) + 1;
-    
-    if (['casual', 'sick', 'monthly', 'lop', 'weekoff'].includes(leave.type)) {
-      if (leave.type === 'weekoff' && diffDays > 2) {
-        throw new Error("Week off cannot be applied for more than 2 consecutive days.");
-      } else if (diffDays > 3) {
-        throw new Error("Continuous leave cannot exceed 3 days. Longer leaves must be approved separately or marked as Absent.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(leave.fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(leave.toDate)) {
+      throw new Error('Invalid date format. Expected YYYY-MM-DD.');
+    }
+    if (leave.toDate < leave.fromDate) {
+      throw new Error('To Date cannot be earlier than From Date.');
+    }
+
+    const todayIst = getIstDateStr();
+    const yesterdayIst = getPreviousIstDateStr(todayIst);
+
+    if (leave.type === 'weekoff') {
+      if (!isValidAdvanceWeekOffDate(leave.fromDate, todayIst)) {
+        throw new Error(
+          'Week Off must be applied in advance (before the Week Off date). You cannot apply for today or a past/previous date.'
+        );
       }
-    } else if (leave.type === 'maternity' || leave.type === 'maternity_unpaid') {
-      if (diffDays > 90) {
-        throw new Error("Maternity leave cannot exceed 90 days.");
+    } else if (leave.fromDate < yesterdayIst) {
+      throw new Error(
+        'You cannot apply for past dates beyond yesterday (retroactive applications allowed within 24 hours).'
+      );
+    }
+
+    const diffDays = getInclusiveDayCount(leave.fromDate, leave.toDate);
+
+    if (leave.type === 'weekoff') {
+      if (diffDays > 2) {
+        throw new Error('Week off cannot be applied for more than 2 consecutive days.');
+      }
+    } else if (['casual', 'sick', 'monthly', 'lop'].includes(leave.type)) {
+      if (diffDays > 3) {
+        throw new Error('Continuous leave cannot exceed 3 days. Longer leaves must be approved separately or marked as Absent.');
       }
     } else if (leave.type === 'paternity') {
       if (diffDays > 7) {
-        throw new Error("Paternity leave can only be applied for up to 7 consecutive days at a time. After 7 days, you can re-apply for remaining days.");
+        throw new Error('Paternity leave can only be applied for up to 7 consecutive days at a time. After 7 days, you can re-apply for remaining days.');
+      }
+    } else if (leave.type === 'maternity' || leave.type === 'maternity_unpaid') {
+      if (diffDays > 90) {
+        throw new Error('Maternity leave cannot exceed 90 days.');
       }
     }
 
@@ -52,19 +90,56 @@ export async function submitLeaveRequest(empId: string, leave: Omit<LeaveRequest
     if (checkErr) throw checkErr;
 
     if (existingRequests && existingRequests.length > 0) {
-      const reqFrom = from.getTime();
-      const reqTo = to.getTime();
-
       for (const ex of existingRequests) {
-        const exFrom = new Date(ex.from_date).getTime();
-        const exTo = new Date(ex.to_date).getTime();
-
-        // Overlap collision detected
-        if (reqFrom <= exTo && reqTo >= exFrom) {
+        if (leave.fromDate <= ex.to_date && leave.toDate >= ex.from_date) {
           throw new Error(
             `You already have a leave request (${ex.status}) covering ${ex.from_date} to ${ex.to_date}. If you wish to re-apply, please cancel/delete your pending request first.`
           );
         }
+      }
+    }
+
+    // Enforce monthly Week Off quota across already-pending and approved requests
+    if (leave.type === 'weekoff') {
+      const { data: empProfile } = await supabase
+        .from(DB_TABLES.EMPLOYEES)
+        .select('gender')
+        .eq('id', empId)
+        .maybeSingle();
+      const maxWoPerMonth = String(empProfile?.gender || '').toLowerCase() === 'female' ? 3 : 2;
+      const targetMonth = leave.fromDate.slice(0, 7);
+      let usedWoInMonth = 0;
+      (existingRequests || []).forEach((ex: any) => {
+        if (String(ex.leave_type || '').toLowerCase() !== 'weekoff') return;
+        const [sy, sm, sd] = String(ex.from_date).split('-').map(Number);
+        const [ey, em, ed] = String(ex.to_date).split('-').map(Number);
+        const c = new Date(Date.UTC(sy, (sm || 1) - 1, sd || 1));
+        const e = new Date(Date.UTC(ey, (em || 1) - 1, ed || 1));
+        let guard = 0;
+        while (c <= e && guard < 10) {
+          if (c.toISOString().slice(0, 7) === targetMonth) usedWoInMonth += 1;
+          c.setUTCDate(c.getUTCDate() + 1);
+          guard++;
+        }
+      });
+      const reqWoDaysInMonth = (() => {
+        let count = 0;
+        const [sy, sm, sd] = leave.fromDate.split('-').map(Number);
+        const [ey, em, ed] = leave.toDate.split('-').map(Number);
+        const c = new Date(Date.UTC(sy, (sm || 1) - 1, sd || 1));
+        const e = new Date(Date.UTC(ey, (em || 1) - 1, ed || 1));
+        let guard = 0;
+        while (c <= e && guard < 10) {
+          if (c.toISOString().slice(0, 7) === targetMonth) count += 1;
+          c.setUTCDate(c.getUTCDate() + 1);
+          guard++;
+        }
+        return count;
+      })();
+      if (usedWoInMonth + reqWoDaysInMonth > maxWoPerMonth) {
+        throw new Error(
+          `Monthly Week Off limit reached (${usedWoInMonth}/${maxWoPerMonth} already used or pending for ${targetMonth}).`
+        );
       }
     }
 
@@ -93,11 +168,9 @@ export async function submitLeaveRequest(empId: string, leave: Omit<LeaveRequest
         .order('created_at', { ascending: true })
         .order('id', { ascending: true });
 
-      const overlappingPost = (postRows || []).filter(r => {
-        const rf = new Date(r.from_date).getTime();
-        const rt = new Date(r.to_date).getTime();
-        return from.getTime() <= rt && to.getTime() >= rf;
-      });
+      const overlappingPost = (postRows || []).filter(
+        r => leave.fromDate <= r.to_date && leave.toDate >= r.from_date
+      );
       if (overlappingPost.length > 1 && overlappingPost[0].id !== insertedRow.id) {
         await supabase.from(DB_TABLES.LEAVE_REQUESTS).delete().eq('id', insertedRow.id);
       }
@@ -265,17 +338,21 @@ export async function updateLeaveRequestStatus(
     return;
   }
 
-  const { error } = await supabase
+  // Atomic optimistic lock on Pending status so concurrent clicks cannot double-approve
+  const { data: updatedRows, error } = await supabase
     .from(DB_TABLES.LEAVE_REQUESTS)
     .update({ status: status, admin_note: adminNote || '' })
-    .eq('id', requestId);
+    .eq('id', requestId)
+    .in('status', ['Pending', 'pending'])
+    .select('id');
 
   if (error) throw error;
+  if (!updatedRows || updatedRows.length === 0) {
+    return;
+  }
 
   if (status === 'Approved' && request) {
-    const from = new Date(request.from_date);
-    const to = new Date(request.to_date);
-    const diffDays = Math.ceil((to.getTime() - from.getTime()) / (1000 * 3600 * 24)) + 1;
+    const diffDays = getInclusiveDayCount(request.from_date, request.to_date);
 
     if (request.leave_type === 'monthly') {
       const monthStr = request.from_date.substring(0, 7); // YYYY-MM
@@ -319,6 +396,14 @@ export async function updateLeaveRequestStatus(
         let allotted = 0;
         if (request.leave_type === 'sick') allotted = 1;
         else if (request.leave_type === 'casual') allotted = 1;
+        else if (request.leave_type === 'weekoff') {
+          const { data: empGenderRow } = await supabase
+            .from(DB_TABLES.EMPLOYEES)
+            .select('gender')
+            .eq('id', request.employee_id)
+            .maybeSingle();
+          allotted = String(empGenderRow?.gender || '').toLowerCase() === 'female' ? 3 : 2;
+        }
         else if (request.leave_type === 'maternity' || request.leave_type === 'maternity_unpaid') allotted = 90;
         else if (request.leave_type === 'paternity') allotted = 15;
         else if (request.leave_type === 'lop') allotted = 0;
@@ -334,35 +419,31 @@ export async function updateLeaveRequestStatus(
       }
     }
 
-    // Auto-sync approved leave into Attendance table
+    // Auto-sync approved leave into Attendance table using exact normalized DB statuses
     const [startYear, startMonth, startDay] = request.from_date.split('-').map(Number);
     const [endYear, endMonth, endDay] = request.to_date.split('-').map(Number);
-    const cur = new Date(startYear, startMonth - 1, startDay);
-    const end = new Date(endYear, endMonth - 1, endDay);
+    const cur = new Date(Date.UTC(startYear, startMonth - 1, startDay));
+    const end = new Date(Date.UTC(endYear, endMonth - 1, endDay));
 
     const isWeekoff = request.leave_type === 'weekoff';
-    const targetStatus = isWeekoff ? 'weekoff' : 'leave';
+    const targetStatus = isWeekoff ? 'Weekoff' : 'Leave';
     const targetNote = isWeekoff ? 'Approved Week Off' : `Approved Leave: ${request.leave_type}`;
 
     while (cur <= end) {
-      const y = cur.getFullYear();
-      const m = String(cur.getMonth() + 1).padStart(2, '0');
-      const d = String(cur.getDate()).padStart(2, '0');
-      const dateStr = `${y}-${m}-${d}`;
+      const dateStr = cur.toISOString().slice(0, 10);
 
       const { data: attList } = await supabase
         .from(DB_TABLES.ATTENDANCE)
         .select('id')
         .eq('employee_id', request.employee_id)
         .eq('date', dateStr)
-        .order('session_number', { ascending: true })
-        .limit(1);
+        .order('session_number', { ascending: true });
 
       const att = attList?.[0];
       if (att) {
         await supabase
           .from(DB_TABLES.ATTENDANCE)
-          .update({ 
+          .update({
             status: targetStatus,
             punch_note: targetNote
           })
@@ -370,14 +451,15 @@ export async function updateLeaveRequestStatus(
       } else {
         await supabase
           .from(DB_TABLES.ATTENDANCE)
-          .insert([{ 
-            employee_id: request.employee_id, 
-            date: dateStr, 
+          .insert([{
+            employee_id: request.employee_id,
+            date: dateStr,
             status: targetStatus,
-            punch_note: targetNote
+            punch_note: targetNote,
+            session_number: 1
           }]);
       }
-      cur.setDate(cur.getDate() + 1);
+      cur.setUTCDate(cur.getUTCDate() + 1);
     }
 
     // Broadcast approved leave announcement to Company Group (`group_all`)
@@ -387,7 +469,7 @@ export async function updateLeaveRequestStatus(
 
 export async function updateLeaveBalances(empId: string, leaveType: LeaveType, allotted: number, used: number): Promise<void> {
   if (leaveType === 'monthly') {
-    const currentMonth = new Date().toISOString().substring(0, 7);
+    const currentMonth = getIstMonthStr();
     const { data: quota } = await supabase
       .from(DB_TABLES.MONTHLY_LEAVE_QUOTA)
       .select('id')

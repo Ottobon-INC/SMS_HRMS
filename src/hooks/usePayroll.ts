@@ -1,9 +1,10 @@
-import { Employee, Payslip, AdvanceRequest, StatutorySnapshot, AdvanceSlipDetail, MissedPunchRequest, DutyRosterShift } from '../types';
+import { Employee, Payslip, AdvanceRequest, StatutorySnapshot, AdvanceSlipDetail, MissedPunchRequest, DutyRosterShift, OvertimeRequest } from '../types';
 import * as payrollService from '../lib/services/payroll-service';
 import { decrementInstallment } from '../lib/services/advance-service';
 import { fetchPayrollConfig } from '../lib/services/payroll-config-service';
 import { computeAttendanceStats } from '../lib/utils/attendance-stats';
 import { buildAdvanceSlipDetail, resolveAdvancesForPayroll } from '../lib/utils/advance-calculator';
+import { calculateApprovedMonthlyOvertime } from '../shared/utils/date-format';
 import { AttendanceRecord, LeaveRequest } from '../types';
 
 export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) {
@@ -51,7 +52,8 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
     missedPunchRequests?: MissedPunchRequest[],
     statutorySnapshot?: StatutorySnapshot,
     existingPayslip?: Payslip,
-    shifts?: DutyRosterShift[]
+    shifts?: DutyRosterShift[],
+    overtimeRequests?: OvertimeRequest[]
   ) => {
     if (isLocalMode) {
       alert("Payslip updates require an online database connection.");
@@ -121,15 +123,29 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
       });
     }
 
+    const otSummary = calculateApprovedMonthlyOvertime(
+      overtimeRequests || [],
+      basicPay,
+      month,
+      config.overtime_multiplier,
+      config.overtime_effective_month,
+      { attendanceRecords, leaveRequests, shifts }
+    );
+
+    const allowancesArr: { nameKey: string; amount: number }[] = [
+      { nameKey: 'hra', amount: hraAmt },
+      { nameKey: 'medicalAllow', amount: medAmt },
+      { nameKey: 'conveyanceAllow', amount: convAmt },
+    ];
+    if (otSummary.totalPay > 0) {
+      allowancesArr.push({ nameKey: 'overtimePay', amount: otSummary.totalPay });
+    }
+
     const payslip: Payslip = {
       id: `PS-${empId}-${month}`,
       month,
       basicPay,
-      allowances: [
-        { nameKey: 'hra', amount: hraAmt },
-        { nameKey: 'medicalAllow', amount: medAmt },
-        { nameKey: 'conveyanceAllow', amount: convAmt }
-      ],
+      allowances: allowancesArr,
       deductions: deductionsArr,
       advanceMoneyTaken: advanceInstallmentTotal > 0,
       advanceMoneyAmount: advanceInstallmentTotal,
@@ -144,7 +160,10 @@ export function usePayroll(isLocalMode: boolean, loadData: () => Promise<void>) 
       customFields: [],
       statutorySnapshot: {
         ...(statutorySnapshot || {}),
-        advanceDetails
+        advanceDetails,
+        overtimeDetails: otSummary.details,
+        totalOvertimeHours: otSummary.totalHours,
+        totalOvertimePay: otSummary.totalPay,
       }
     };
 

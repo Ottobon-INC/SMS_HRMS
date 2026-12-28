@@ -52,3 +52,35 @@ export interface MissedPunchRequest {
   resolvedBy?: string;
   createdAt: string;
 }
+
+export type OvertimeStatus = 'pending' | 'approved' | 'rejected';
+
+export interface OvertimeRequest {
+  id: string;
+  employeeId: string;
+  employeeName?: string;
+  employeeDesignation?: string;
+  attendanceId?: string;
+  workDate: string; // YYYY-MM-DD
+  shiftLabel?: string;
+  scheduledHours: number;
+  checkInTime?: string;
+  checkOutTime?: string;
+  totalWorkedHours: number;
+  claimedOtHours: number;
+  approvedOtHours?: number;
+  hourlyRateSnapshot?: number;
+  otMultiplier: number;
+  otAmount?: number;
+  reasonCategory: string;
+  reasonDetails?: string;
+  checkInLocation?: string;
+  checkOutLocation?: string;
+  checkInPhotoUrl?: string;
+  checkOutPhotoUrl?: string;
+  status: OvertimeStatus;
+  adminNote?: string;
+  resolvedBy?: string;
+  resolvedAt?: string;
+  createdAt: string;
+}

@@ -1,5 +1,5 @@
 import { AttendanceRecord, DutyRosterShift, LeaveRequest, MissedPunchRequest } from '../../types';
-import { computeWorkedHours, getIstDateStr, parseLocalDate } from './date-format';
+import { computeWorkedHours, getIstDateStr, getIstEpochMs, getRequiredShiftHours, parseLocalDate } from './date-format';
 import {
   calculateMissedPunchPenaltyHalfDays,
   hasMispunchMarker,
@@ -34,6 +34,7 @@ export function computeAttendanceStats(
   let mispunchPenaltyHalfDays = 0;
   let nonMispunchHalfDays = 0;
   let mispunchSequenceInMonth = 0;
+  let earlyExitSequenceInMonth = 0;
 
   // Tenure check: >= 1 year by end of target month grants 2 paid leaves (1 CL + 1 SL)
   let hasOneYearTenure = false;
@@ -78,12 +79,15 @@ export function computeAttendanceStats(
     }
   });
 
-  // Index Duty Roster Week Offs by date
+  // Index Duty Roster Week Offs & shifts by date
   const rosterOffDates = new Set<string>();
+  const rosterShiftsByDate = new Map<string, DutyRosterShift>();
   (shifts || []).forEach(s => {
     if (s.shiftDate && s.shiftDate.startsWith(month)) {
       if (s.shiftLabel === 'Off' || s.shiftLabel?.toLowerCase().includes('off')) {
         rosterOffDates.add(s.shiftDate);
+      } else {
+        rosterShiftsByDate.set(s.shiftDate, s);
       }
     }
   });
@@ -185,9 +189,22 @@ export function computeAttendanceStats(
       const adm = (req.adminNote || '').toLowerCase();
       return st === 'approved' || st === 'pending' || (st === 'rejected' && (adm.includes('auto-resolved') || adm.includes('auto-expired')));
     });
+    const completedDayRecs = dayRecs.filter(r => Boolean(r.checkInTime && r.checkOutTime));
+    const openDayRec = dayRecs.find(r => Boolean(r.checkInTime && !r.checkOutTime));
+    const isPastUnclosed = Boolean(
+      isPastDay &&
+      completedDayRecs.length === 0 &&
+      openDayRec?.checkInTime &&
+      (() => {
+        const startMs = getIstEpochMs(dayStr, openDayRec.checkInTime);
+        return startMs === null || (Date.now() - startMs) / 3600000 >= 18;
+      })()
+    );
+
     const hasMispunchEventOnDay =
       recStatus === 'mispunch' ||
       validDayMissed.length > 0 ||
+      isPastUnclosed ||
       (hasMispunchMarker(combinedNote) && Boolean(rec?.checkInTime || recStatus === 'half-day' || recStatus === 'mispunch'));
 
     if (rec || validDayMissed.length > 0) {
@@ -210,9 +227,25 @@ export function computeAttendanceStats(
           daysPresent += 1;
         }
       } else if (rec) {
-        const workedHrs = computeWorkedHours(rec.checkInTime, rec.checkOutTime);
-        const isFull8Hr = workedHrs !== null && workedHrs >= 7.8;
-        if (recStatus === 'half-day' && !isFull8Hr) {
+        const workedHrs = completedDayRecs.length > 0
+          ? completedDayRecs.reduce((sum, r) => sum + (computeWorkedHours(r.checkInTime, r.checkOutTime) || 0), 0)
+          : computeWorkedHours(rec.checkInTime, rec.checkOutTime);
+        const requiredHrs = getRequiredShiftHours(rosterShiftsByDate.get(dayStr));
+        const isFullShift = workedHrs !== null && workedHrs >= requiredHrs - 0.2;
+        const isShortCompletedShift = !openDayRec && workedHrs !== null && workedHrs < requiredHrs - 0.2;
+
+        if (isShortCompletedShift) {
+          earlyExitSequenceInMonth += 1;
+          const isExplicitHalf = recStatus === 'half-day';
+          const isCut = isExplicitHalf || (workedHrs as number) < 4.0 || isMispunchPenaltyOccurrence(earlyExitSequenceInMonth);
+          if (isCut) {
+            daysPresent += 0.5;
+            halfDays += 1;
+            nonMispunchHalfDays += 1;
+          } else {
+            daysPresent += 1;
+          }
+        } else if (recStatus === 'half-day' && !isFullShift) {
           daysPresent += 0.5;
           halfDays += 1;
           nonMispunchHalfDays += 1;
@@ -240,14 +273,16 @@ export function computeAttendanceStats(
   if (daysPresent < 0) daysPresent = 0;
   const leavesTaken = paidLeaves + lopDays;
 
-  const approvedMissedPunchCount = (missedPunchRequests || []).filter(
-    req => (req.status || '').toLowerCase() === 'approved' && req.missedDate && req.missedDate.startsWith(month)
-  ).length;
+  const approvedMissedUniqueDates = new Set(
+    (missedPunchRequests || [])
+      .filter(req => (req.status || '').toLowerCase() === 'approved' && req.missedDate && req.missedDate.startsWith(month))
+      .map(req => req.missedDate)
+  ).size;
 
-  // Mispunch half-day cuts strictly follow the 2-cycle policy without double-billing
+  // Mispunch half-day cuts strictly follow the 2-cycle policy without double-billing same-day requests
   const totalMissedPenaltyHalfDays = Math.max(
     mispunchPenaltyHalfDays,
-    calculateMissedPunchPenaltyHalfDays(approvedMissedPunchCount)
+    calculateMissedPunchPenaltyHalfDays(approvedMissedUniqueDates)
   );
 
   return {

@@ -6,7 +6,7 @@ import TickerAlert from './TickerAlert';
 import { defaultPayrollConfig } from '../lib/services/payroll-config-service';
 import { getTieredAllowances } from '../lib/services/payroll-service';
 import { countPendingMissedPunches } from '../lib/services/missed-punch-service';
-import { getIstDateStr } from '../lib/utils';
+import { getIstDateStr, getPreviousIstDateStr, getSessionElapsedSeconds } from '../lib/utils';
 
 interface AdminDashboardProps {
   language: Language;
@@ -106,16 +106,25 @@ export default function AdminDashboard({ language, employees, setActiveTab }: Ad
     }
   }[language];
 
-  // Get today's date string (IST)
+  // Get today's date string (IST) + yesterday for active Night/Afternoon overnight shifts
   const todayStr = getIstDateStr();
-  
-  // Collect today's check-ins with location
+  const yesterdayStr = getPreviousIstDateStr(todayStr);
+
+  // Collect today's check-ins (plus open overnight sessions from yesterday within 18h)
   const todaysCheckIns = employees
     .map(emp => {
       const todayLog = (emp.checkInLogs || []).find(log => log.date === todayStr);
+      const overnightLog = !todayLog
+        ? (emp.checkInLogs || []).find(log =>
+            log.date === yesterdayStr &&
+            log.checkInTime &&
+            !log.checkOutTime &&
+            getSessionElapsedSeconds(log.date, log.checkInTime) / 3600 <= 18
+          )
+        : undefined;
       return {
         emp,
-        log: todayLog
+        log: todayLog || overnightLog
       };
     })
     .filter(item => item.log && item.log.checkInTime)

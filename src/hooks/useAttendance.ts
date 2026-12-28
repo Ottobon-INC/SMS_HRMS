@@ -1,6 +1,7 @@
 import { AttendanceStatus, PunchType } from '../types';
 import * as attendanceService from '../lib/services/attendance-service';
 import { checkGeofence, resolveAllowedLocations } from '../lib/geofence';
+import { getIstDateStr, getIstTimeStr } from '../shared/utils/date-format';
 
 /** Helper: get GPS position with a configurable timeout and accuracy mode */
 function getPosition(enableHighAccuracy: boolean, timeout: number, maximumAge: number = 0): Promise<GeolocationPosition> {
@@ -119,7 +120,7 @@ export function useAttendance(isLocalMode: boolean, loadData: () => Promise<void
         }
 
         try {
-          const today = new Date().toISOString().split('T')[0];
+          const today = getIstDateStr();
           const allowedLocations = await resolveAllowedLocations(empId, today);
           const geoCheck = checkGeofence(latitude, longitude, allowedLocations, accuracyMeters);
           if (!geoCheck.allowed) {
@@ -132,6 +133,18 @@ export function useAttendance(isLocalMode: boolean, loadData: () => Promise<void
             success: false,
             error: `Unable to verify office location: ${geoErr.message || 'Server connection error'}. Please try again.`
           };
+        }
+      } else if (isCurrentlyCheckedIn && !isCampOrField && !isSystemTerminal && latitude !== null && longitude !== null) {
+        // Resolve exact office geofence label (e.g. SMS-KGH) on checkout without ever blocking punch-out
+        try {
+          const today = getIstDateStr();
+          const allowedLocations = await resolveAllowedLocations(empId, today);
+          const geoCheck = checkGeofence(latitude, longitude, allowedLocations, accuracyMeters);
+          if (geoCheck.allowed && geoCheck.matchedLocation) {
+            locationStr = geoCheck.matchedLocation;
+          }
+        } catch {
+          // Non-blocking fallback to reverse-geocoded locationStr
         }
       } else if (isCampOrField) {
         locationStr = locationStr ? `Camp/Field (${locationStr})` : 'Camp / Field Assignment';
@@ -162,9 +175,15 @@ export function useAttendance(isLocalMode: boolean, loadData: () => Promise<void
       }
 
       if (isCurrentlyCheckedIn) {
+        const outTimeStr = getIstTimeStr();
         await attendanceService.clockOutEmployee(empId, photoData, locationStr, latLngStr, punchNote, statusOverride);
         await loadData();
-        return { success: true };
+        return {
+          success: true,
+          checkOutTime: outTimeStr,
+          checkOutLocation: locationStr || 'Recorded Location',
+          workDate: getIstDateStr(),
+        };
       } else {
         // 1. Run auto punch-out for unclosed sessions older than 24 hours (never blocks today's check-in)
         try {

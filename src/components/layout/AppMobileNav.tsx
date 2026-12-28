@@ -19,13 +19,15 @@ interface AppMobileNavProps {
   language: Language;
   activeTab: string;
   onSelectTab: (tab: string) => void;
+  pendingOvertimeCount?: number;
 }
 
 export const AppMobileNav: React.FC<AppMobileNavProps> = ({
   currentUser,
   language,
   activeTab,
-  onSelectTab
+  onSelectTab,
+  pendingOvertimeCount = 0
 }) => {
   const isAdmin = currentUser.role === 'admin';
 
@@ -92,6 +94,21 @@ export const AppMobileNav: React.FC<AppMobileNavProps> = ({
           >
             <Clock className="w-5 h-5" />
             <span className="text-[8px] font-bold uppercase mt-1 leading-none">Mispunch</span>
+          </button>
+
+          <button
+            onClick={() => onSelectTab('overtimeApprovals')}
+            className={`relative shrink-0 flex flex-col items-center justify-center min-w-[3.5rem] h-12 rounded-xl transition-all cursor-pointer ${
+              activeTab === 'overtimeApprovals' ? 'text-teal-600 scale-105' : 'text-slate-400 hover:text-slate-600'
+            }`}
+          >
+            <Clock className="w-5 h-5" />
+            <span className="text-[8px] font-bold uppercase mt-1 leading-none">Overtime</span>
+            {pendingOvertimeCount > 0 && (
+              <span className="absolute top-0.5 right-1 px-1 text-[8px] font-black rounded-full bg-amber-500 text-white leading-tight">
+                {pendingOvertimeCount}
+              </span>
+            )}
           </button>
 
           <button

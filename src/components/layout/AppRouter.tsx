@@ -43,6 +43,7 @@ const AdminDashboard = lazyWithRetry(() => import('../AdminDashboard'));
 const EmployeeDirectory = lazyWithRetry(() => import('../EmployeeDirectory'));
 const AdminAttendance = lazyWithRetry(() => import('../AdminAttendance'));
 const AdminMissedPunches = lazyWithRetry(() => import('../AdminMissedPunches'));
+const AdminOvertimeApprovals = lazyWithRetry(() => import('../AdminOvertimeApprovals'));
 const FieldOpsModule = lazyWithRetry(() => import('../FieldOpsModule'));
 const AdminLeaveApprovals = lazyWithRetry(() => import('../AdminLeaveApprovals'));
 const AdminAdvanceApprovals = lazyWithRetry(() => import('../AdminAdvanceApprovals'));
@@ -122,6 +123,7 @@ interface AppRouterProps {
   onUpdateTask: (id: string, updates: any) => Promise<void>;
   onDeleteTask: (id: string) => Promise<void>;
   onUpdateTaskStatus: (id: string, status: any) => Promise<void>;
+  onRefreshData?: () => Promise<void>;
 }
 
 export const AppRouter: React.FC<AppRouterProps> = ({
@@ -160,7 +162,8 @@ export const AppRouter: React.FC<AppRouterProps> = ({
   onCreateTask,
   onUpdateTask,
   onDeleteTask,
-  onUpdateTaskStatus
+  onUpdateTaskStatus,
+  onRefreshData
 }) => {
   switch (activeTab) {
     // --- EMPLOYEE MODULES ---
@@ -180,6 +183,7 @@ export const AppRouter: React.FC<AppRouterProps> = ({
           }
           pins={currentUser.locationPins || []}
           onAddPin={onAddPin}
+          onRefreshData={onRefreshData}
         />
       );
     case 'attendance':
@@ -190,6 +194,7 @@ export const AppRouter: React.FC<AppRouterProps> = ({
           leaveRequests={currentUser.leaveRequests || []}
           missedPunchRequests={currentUser.missedPunchRequests || []}
           shifts={currentUser.shifts || []}
+          overtimeRequests={currentUser.overtimeRequests || []}
           joiningDate={currentUser.joiningDate}
           employeeId={currentUser.id}
           employeeName={currentUser.name}
@@ -275,6 +280,7 @@ export const AppRouter: React.FC<AppRouterProps> = ({
           leaveRequests={currentUser.leaveRequests || []}
           missedPunchRequests={currentUser.missedPunchRequests || []}
           shifts={currentUser.shifts || []}
+          overtimeRequests={currentUser.overtimeRequests || []}
         />
       );
 
@@ -321,6 +327,15 @@ export const AppRouter: React.FC<AppRouterProps> = ({
           language={language}
           employees={employees}
           adminId={currentUser.id}
+        />
+      );
+    case 'overtimeApprovals':
+      return (
+        <AdminOvertimeApprovals
+          language={language}
+          employees={employees}
+          adminId={currentUser.id}
+          onRefreshData={onRefreshData}
         />
       );
     case 'fieldOps':

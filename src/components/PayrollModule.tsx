@@ -1,13 +1,15 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Edit2, Save, X, Printer, Plus, Trash2, RefreshCcw } from 'lucide-react';
-import { Language, Payslip, Allowance, Deduction, BankDetails, AttendanceRecord, LeaveRequest, CustomPayrollField, StatutorySnapshot } from '../types';
+import { Language, Payslip, Allowance, Deduction, BankDetails, AttendanceRecord, LeaveRequest, CustomPayrollField, StatutorySnapshot, OvertimeRequest } from '../types';
 import { translations } from '../translations';
 import { numberToWords, formatMonth } from '../lib/utils';
 import { computeAttendanceStats } from '../lib/utils/attendance-stats';
 import { formatShortDate, formatYYYYMM } from '../lib/utils/advance-calculator';
+import { fetchPayrollConfig, PayrollConfig, defaultPayrollConfig } from '../lib/services/payroll-config-service';
+import { calculateApprovedMonthlyOvertime, isOvertimeEffectiveForMonthOrDate } from '../shared/utils/date-format';
 import SmsLogo from './SmsLogo';
 
-const STANDARD_ALLOWANCE_KEYS = ['hra', 'medicalAllow', 'conveyanceAllow', 'specialAllow'];
+const STANDARD_ALLOWANCE_KEYS = ['hra', 'medicalAllow', 'conveyanceAllow', 'specialAllow', 'overtimePay'];
 const STANDARD_DEDUCTION_KEYS = [
   'providentFund',
   'professionalTax',
@@ -50,6 +52,7 @@ interface PayrollModuleProps {
   leaveRequests?: LeaveRequest[];
   missedPunchRequests?: import('../types').MissedPunchRequest[];
   shifts?: import('../types').DutyRosterShift[];
+  overtimeRequests?: OvertimeRequest[];
 }
 
 export default function PayrollModule({
@@ -73,9 +76,15 @@ export default function PayrollModule({
   attendanceRecords = [],
   leaveRequests = [],
   missedPunchRequests = [],
-  shifts = []
+  shifts = [],
+  overtimeRequests = []
 }: PayrollModuleProps) {
   const t = translations[language];
+  const [otPolicyConfig, setOtPolicyConfig] = useState<PayrollConfig>(defaultPayrollConfig);
+
+  useEffect(() => {
+    fetchPayrollConfig().then(setOtPolicyConfig).catch(() => {});
+  }, []);
 
   // Sort payslips reverse chronologically (latest month first, e.g. 2026-10, 2026-09...)
   const sortedPayslips = React.useMemo(() => {
@@ -175,7 +184,36 @@ export default function PayrollModule({
 
   // Math Calculations (Live/Draft vs Standard)
   const basicPayValue = isEditing ? draftBasicPay : activeSlip.basicPay;
-  const allowancesList = isEditing ? draftAllowances : activeSlip.allowances;
+  const otEffectiveFrom = otPolicyConfig.overtime_effective_month;
+  const otSummary = calculateApprovedMonthlyOvertime(
+    overtimeRequests,
+    basicPayValue,
+    activeSlip.month,
+    otPolicyConfig.overtime_multiplier,
+    otEffectiveFrom,
+    { attendanceRecords, leaveRequests, shifts }
+  );
+  const isOtMonthActive = isOvertimeEffectiveForMonthOrDate(activeSlip.month, otEffectiveFrom);
+  const snapshotOtDetails = isOtMonthActive ? (activeSlip.statutorySnapshot?.overtimeDetails || []) : [];
+  const displayOtDetails = otSummary.details.length > 0 ? otSummary.details : snapshotOtDetails;
+  const displayOtHours = otSummary.totalHours > 0
+    ? otSummary.totalHours
+    : (isOtMonthActive ? (activeSlip.statutorySnapshot?.totalOvertimeHours || 0) : 0);
+  const displayOtPay = otSummary.totalPay > 0
+    ? otSummary.totalPay
+    : (isOtMonthActive ? (activeSlip.statutorySnapshot?.totalOvertimePay || 0) : 0);
+
+  let allowancesList: Allowance[] = isEditing ? draftAllowances : [...activeSlip.allowances];
+  if (!isEditing && !activeSlip.isManuallyEdited) {
+    if (!isOtMonthActive) {
+      allowancesList = allowancesList.filter(a => a.nameKey !== 'overtimePay');
+    } else if (overtimeRequests.length > 0 || otSummary.totalPay > 0) {
+      allowancesList = allowancesList.filter(a => a.nameKey !== 'overtimePay');
+      if (otSummary.totalPay > 0) {
+        allowancesList.push({ nameKey: 'overtimePay', amount: otSummary.totalPay });
+      }
+    }
+  }
   const baseDeductionsList = isEditing ? draftDeductions : activeSlip.deductions.filter(d => d.nameKey !== 'incomeTax');
 
   // Daily pay rate
@@ -333,13 +371,18 @@ export default function PayrollModule({
     const cleanedDeductions = draftDeductions
       .map(d => ({ nameKey: (d.nameKey || '').trim() || 'Custom Deduction', amount: Number(d.amount || 0) }));
 
+    const manualOtRow = cleanedAllowances.find(a => a.nameKey === 'overtimePay');
+    const preservedOtPay = manualOtRow ? manualOtRow.amount : 0;
     const statutorySnapshot: StatutorySnapshot = {
       panNo: cleanedPan,
       pfUan: cleanedPfUan,
       esiNo: cleanedEsiNo,
       bankDetails: cleanedBank,
       customFields: cleanedCustomFields,
-      advanceDetails: draftAdvanceTaken ? activeSlip.statutorySnapshot?.advanceDetails : []
+      advanceDetails: draftAdvanceTaken ? activeSlip.statutorySnapshot?.advanceDetails : [],
+      overtimeDetails: preservedOtPay > 0 ? activeSlip.statutorySnapshot?.overtimeDetails : [],
+      totalOvertimeHours: preservedOtPay > 0 ? (activeSlip.statutorySnapshot?.totalOvertimeHours ?? displayOtHours) : 0,
+      totalOvertimePay: preservedOtPay
     };
 
     setIsSaving(true);
@@ -635,7 +678,11 @@ export default function PayrollModule({
                   <div className="flex justify-between p-2"><span>Basic Salary</span><span>{activeSlip.basicPay.toLocaleString('en-IN')}</span></div>
                   {allowancesList.map((a, i) => (
                     <div key={i} className="flex justify-between p-2">
-                      <span>{t[a.nameKey] || a.nameKey}</span>
+                      <span>
+                        {a.nameKey === 'overtimePay'
+                          ? `${t.overtimePay || 'Overtime Pay (OT)'}${displayOtHours > 0 ? ` (${displayOtHours.toFixed(2)} hrs)` : ''}`
+                          : (t[a.nameKey] || a.nameKey)}
+                      </span>
                       <span>{a.amount.toLocaleString('en-IN')}</span>
                     </div>
                   ))}
@@ -768,6 +815,50 @@ export default function PayrollModule({
                     <span>
                       Basic After Advance Cut: <strong>Rs. {Math.max(0, activeSlip.basicPay - (activeSlip.advanceMoneyAmount || 0)).toLocaleString('en-IN')}</strong>
                     </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 6c. Overtime Earnings Breakdown */}
+            {isOtMonthActive && (displayOtDetails.length > 0 || displayOtPay > 0) && (
+              <div className="border border-black mb-6 text-xs">
+                <div className="bg-gray-100 border-b border-black px-3 py-1.5 font-bold uppercase tracking-wider flex justify-between items-center">
+                  <span>{language === 'te' ? 'ఓవర్‌టైమ్ (OT) వేతన వివరాలు' : 'Overtime (OT) Earnings Breakdown'}</span>
+                  <span>
+                    {displayOtHours.toFixed(2)} hrs = Rs. {displayOtPay.toLocaleString('en-IN')}
+                  </span>
+                </div>
+                {displayOtDetails.length > 0 ? (
+                  <div className="divide-y divide-gray-300">
+                    {displayOtDetails.map((ot, idx) => (
+                      <div key={ot.overtimeId || idx} className="p-2 grid grid-cols-2 sm:grid-cols-5 gap-2">
+                        <div>
+                          <span className="text-[10px] text-gray-500 block uppercase">Date</span>
+                          <span className="font-mono font-bold">{ot.workDate}</span>
+                        </div>
+                        <div className="sm:col-span-2">
+                          <span className="text-[10px] text-gray-500 block uppercase">Reason & Notes</span>
+                          <span className="font-semibold block">{ot.reasonCategory}</span>
+                          {ot.reasonDetails && <span className="text-[10px] text-gray-600 block">{ot.reasonDetails}</span>}
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-gray-500 block uppercase">Approved / Rate</span>
+                          <span className="font-mono font-bold">
+                            {ot.approvedHours.toFixed(2)}h × Rs. {ot.hourlyRate.toFixed(2)}/h
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[10px] text-gray-500 block uppercase">OT Pay</span>
+                          <span className="font-bold text-emerald-700">Rs. {ot.amount.toLocaleString('en-IN')}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="p-2.5 flex justify-between">
+                    <span>Approved Overtime Hours: <strong>{displayOtHours.toFixed(2)} hrs</strong></span>
+                    <span>Total Overtime Pay: <strong>Rs. {displayOtPay.toLocaleString('en-IN')}</strong></span>
                   </div>
                 )}
               </div>

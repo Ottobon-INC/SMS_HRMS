@@ -1,8 +1,25 @@
 import { supabase } from '../supabase-client';
 import { DB_TABLES } from '../../core/database.tables';
 import { Employee, LeaveBalance, LeaveType, LeaveStatus, AttendanceRecord, AttendanceStatus, CheckInLog, Payslip, MonthlyLeaveQuota } from '../../types';
-import { computeWorkedHours, getIstDateStr } from '../../shared/utils/date-format';
+import { computeWorkedHours, getIstDateStr, getIstEpochMs, getPreviousIstDateStr, getRequiredShiftHours } from '../../shared/utils/date-format';
 import { hasMispunchMarker } from '../utils/attendance-mispunch';
+import { mapDbOvertimeRow } from './overtime-service';
+
+async function fetchAllSupabaseRowsPaged(table: string, orderCol: string = 'id', pageSize: number = 1000): Promise<any[]> {
+  const all: any[] = [];
+  let offset = 0;
+  while (true) {
+    let q = supabase.from(table).select('*').range(offset, offset + pageSize - 1);
+    if (orderCol) q = q.order(orderCol, { ascending: true });
+    const { data, error } = await q;
+    if (error) break;
+    const batch = data || [];
+    all.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += pageSize;
+  }
+  return all;
+}
 
 export async function fetchAllEmployeesData(): Promise<Employee[]> {
   let emps: any[] = [];
@@ -15,6 +32,7 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
   let quotaList: any[] = [];
   let missedPunchesList: any[] = [];
   let dutyRosterList: any[] = [];
+  let overtimeRequestsList: any[] = [];
 
   const token = typeof window !== 'undefined' ? localStorage.getItem('hrms_auth_token') : null;
   let fetchedFromDirectory = false;
@@ -44,6 +62,7 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
           quotaList = json.sms_hrms_monthly_leave_quota || [];
           missedPunchesList = json.sms_hrms_missed_punch_requests || [];
           dutyRosterList = json.sms_hrms_duty_roster || [];
+          overtimeRequestsList = json.sms_hrms_overtime_requests || [];
           fetchedFromDirectory = true;
         }
       }
@@ -93,25 +112,22 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
     if (!dbEmps) return [];
     emps = dbEmps;
 
-    const { data: att } = await supabase.from(DB_TABLES.ATTENDANCE).select('*');
-    const { data: leaves } = await supabase.from(DB_TABLES.LEAVE_REQUESTS).select('*');
+    attendanceList = await fetchAllSupabaseRowsPaged(DB_TABLES.ATTENDANCE, 'date');
+    leavesList = await fetchAllSupabaseRowsPaged(DB_TABLES.LEAVE_REQUESTS, 'from_date');
     const { data: balances } = await supabase.from(DB_TABLES.LEAVE_BALANCES).select('*');
     const { data: payroll } = await supabase.from(DB_TABLES.PAYROLL).select('*');
     const { data: advances } = await supabase.from(DB_TABLES.ADVANCE_REQUESTS).select('*');
     const { data: pins } = await supabase.from(DB_TABLES.LOCATION_PINS).select('*');
     const { data: quotas } = await supabase.from(DB_TABLES.MONTHLY_LEAVE_QUOTA).select('*');
-    const { data: missedPunches } = await supabase.from(DB_TABLES.MISSED_PUNCH_REQUESTS).select('*');
-    const { data: dutyRoster } = await supabase.from(DB_TABLES.DUTY_ROSTER).select('*');
+    missedPunchesList = await fetchAllSupabaseRowsPaged(DB_TABLES.MISSED_PUNCH_REQUESTS, 'missed_date');
+    dutyRosterList = await fetchAllSupabaseRowsPaged(DB_TABLES.DUTY_ROSTER, 'shift_date');
+    overtimeRequestsList = await fetchAllSupabaseRowsPaged(DB_TABLES.OVERTIME_REQUESTS, 'work_date').catch(() => []);
 
-    attendanceList = att || [];
-    leavesList = leaves || [];
     balancesList = balances || [];
     payrollList = payroll || [];
     advancesList = advances || [];
     pinsList = pins || [];
     quotaList = quotas || [];
-    missedPunchesList = missedPunches || [];
-    dutyRosterList = dutyRoster || [];
   }
 
   const currentMonth = new Date().toISOString().substring(0, 7);
@@ -214,15 +230,37 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
         submittedAt: l.created_at || l.submitted_at || l.from_date
       }));
 
+    // Map duty roster shifts for this employee first so shift duration thresholds stay exact
+    const empShifts = dutyRosterList
+      .filter(s => s.employee_id === emp.id)
+      .map(s => {
+        const start = s.shift_start?.slice(0, 5) || s.shift_start;
+        const end = s.shift_end?.slice(0, 5) || s.shift_end;
+        return {
+          id: s.id,
+          employeeId: s.employee_id,
+          shiftDate: s.shift_date,
+          shiftStart: start,
+          shiftEnd: end,
+          shiftLabel: s.shift_label,
+          notes: s.notes,
+          colorClass: s.color_class || undefined,
+          isPublished: s.is_published,
+          isOvernight: s.is_overnight ?? (end <= start && s.shift_label !== 'Off')
+        };
+      });
+
     // Map attendance records and check-in logs
     const empAtt = attendanceList.filter(a => a.employee_id === emp.id);
     const attendanceRecords: AttendanceRecord[] = empAtt.map(a => {
       const isOverride = Boolean(a.is_admin_override);
       let recStatus = (a.status || 'present').toLowerCase() as AttendanceStatus;
-      // If NOT an Admin manual override and NOT a mispunch/auto-punchout row, promote >= 7.8 hrs to Present
+      // If NOT an Admin manual override and NOT a mispunch/auto-punchout row, promote >= shift requirement to Present
       if (!isOverride && !hasMispunchMarker(a.punch_note) && recStatus !== 'mispunch') {
         const hrs = computeWorkedHours(a.check_in_time, a.check_out_time);
-        if (hrs !== null && hrs >= 7.8) {
+        const dayRoster = empShifts.find(s => s.shiftDate === a.date);
+        const reqHrs = getRequiredShiftHours(dayRoster);
+        if (hrs !== null && hrs >= reqHrs - 0.2) {
           recStatus = 'present';
         }
       }
@@ -280,9 +318,22 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
         pinType: (p.pin_type || 'other') as import('../../types').PinType
       }));
 
-    // Determine check-in status for today (IST)
+    // Determine check-in status for today (IST) OR yesterday's open overnight shift (< 18h elapsed)
     const todayStr = getIstDateStr();
-    const isCheckedIn = empAtt.some(a => a.date === todayStr && a.check_in_time && !a.check_out_time);
+    const yesterdayStr = getPreviousIstDateStr(todayStr);
+    const nowMs = Date.now();
+    const isCheckedIn = empAtt.some(a => {
+      if (!a.check_in_time || a.check_out_time) return false;
+      if (a.date === todayStr) return true;
+      if (a.date === yesterdayStr) {
+        const startMs = getIstEpochMs(a.date, a.check_in_time);
+        if (startMs !== null) {
+          const elapsedHrs = (nowMs - startMs) / 3600000;
+          return elapsedHrs >= 0 && elapsedHrs <= 18;
+        }
+      }
+      return false;
+    });
 
     // Map payslips sorted reverse-chronologically (latest month first)
     const empPayslips: Payslip[] = payrollList
@@ -417,24 +468,10 @@ export async function fetchAllEmployeesData(): Promise<Employee[]> {
           resolvedBy: m.resolved_by,
           createdAt: m.created_at
         })),
-      shifts: dutyRosterList
-        .filter(s => s.employee_id === emp.id)
-        .map(s => {
-          const start = s.shift_start?.slice(0, 5) || s.shift_start;
-          const end = s.shift_end?.slice(0, 5) || s.shift_end;
-          return {
-            id: s.id,
-            employeeId: s.employee_id,
-            shiftDate: s.shift_date,
-            shiftStart: start,
-            shiftEnd: end,
-            shiftLabel: s.shift_label,
-            notes: s.notes,
-            colorClass: s.color_class || undefined,
-            isPublished: s.is_published,
-            isOvernight: s.is_overnight ?? (end <= start && s.shift_label !== 'Off')
-          };
-        })
+      shifts: empShifts,
+      overtimeRequests: overtimeRequestsList
+        .filter(o => o.employee_id === emp.id)
+        .map(o => mapDbOvertimeRow(o, new Map([[emp.id, emp.name]])))
     };
 
   });

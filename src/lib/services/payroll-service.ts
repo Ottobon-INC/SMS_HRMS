@@ -5,6 +5,7 @@ import { decrementInstallment } from './advance-service';
 import { fetchPayrollConfig, PayrollConfig } from './payroll-config-service';
 import { computeAttendanceStats } from '../utils/attendance-stats';
 import { buildAdvanceSlipDetail, resolveAdvancesForPayroll } from '../utils/advance-calculator';
+import { calculateApprovedMonthlyOvertime } from '../../shared/utils/date-format';
 
 export function getTieredAllowances(basicSalary: number, config: PayrollConfig) {
   const tiers = config.payroll_tiers || [];
@@ -213,10 +214,23 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
 
     // Use dynamic tiered allowances per policy based on basic salary
     const tier = getTieredAllowances(basic, config);
+    const otSummary = calculateApprovedMonthlyOvertime(
+      emp.overtimeRequests || [],
+      basic,
+      month,
+      config.overtime_multiplier,
+      config.overtime_effective_month,
+      {
+        attendanceRecords: emp.attendanceRecords || [],
+        leaveRequests: emp.leaveRequests || [],
+        shifts: emp.shifts || [],
+      }
+    );
     const allowances = [
       { nameKey: 'hra', amount: tier.hra },
       { nameKey: 'medicalAllow', amount: tier.ma },
-      { nameKey: 'conveyanceAllow', amount: tier.ca }
+      { nameKey: 'conveyanceAllow', amount: tier.ca },
+      ...(otSummary.totalPay > 0 ? [{ nameKey: 'overtimePay', amount: otSummary.totalPay }] : [])
     ];
 
     const deductions: { nameKey: string; amount: number }[] = [
@@ -244,6 +258,7 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
       const existingHalfDay = (existingPayslip.deductions || []).find(d => d.nameKey === 'halfDayPenalty')?.amount ?? 0;
       const expectedHalfDay = (stats.halfDayPenaltyDays || 0) > 0 ? Math.round(stats.halfDayPenaltyDays * 0.5 * dailyPay) : 0;
       const existingAdvAmount = existingPayslip.advanceMoneyTaken ? Number(existingPayslip.advanceMoneyAmount || 0) : 0;
+      const existingOvertimePay = (existingPayslip.allowances || []).find(a => a.nameKey === 'overtimePay')?.amount ?? 0;
 
       const isOutOfSync =
         existingPayslip.workingDays !== stats.workingDays ||
@@ -256,7 +271,8 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
         existingAbsent !== expectedAbsent ||
         existingMissed !== expectedMissed ||
         existingHalfDay !== expectedHalfDay ||
-        existingAdvAmount !== resolvedAdv.totalCut;
+        existingAdvAmount !== resolvedAdv.totalCut ||
+        existingOvertimePay !== otSummary.totalPay;
 
       if (!isOutOfSync) {
         continue; // Payslip is already fully up-to-date
@@ -324,7 +340,10 @@ export async function runBulkPayrollForMonth(employees: Employee[], month: strin
         esiNo: emp.esiNo || '',
         bankDetails: emp.bankDetails,
         customFields: emp.customPayrollFields || [],
-        advanceDetails
+        advanceDetails,
+        overtimeDetails: otSummary.details,
+        totalOvertimeHours: otSummary.totalHours,
+        totalOvertimePay: otSummary.totalPay,
       }
     };
 

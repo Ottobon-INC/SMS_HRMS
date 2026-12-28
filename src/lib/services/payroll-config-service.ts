@@ -13,6 +13,9 @@ export interface PayrollTier {
 
 export interface PayrollConfig {
   payroll_tiers?: PayrollTier[];
+  overtime_multiplier?: number;
+  overtime_grace_minutes?: number;
+  overtime_effective_month?: string;
   [key: string]: any;
 }
 
@@ -32,6 +35,11 @@ export const defaultPayrollConfig: PayrollConfig = {
   hra_fixed: 4800,
   medical_allowance: 2000,
   conveyance_allowance: 1500,
+
+  // Overtime (OT) rules — starts next month ('2027-01') by default
+  overtime_multiplier: 1.0,
+  overtime_grace_minutes: 30,
+  overtime_effective_month: '2027-01',
 };
 
 export async function fetchPayrollConfig(): Promise<PayrollConfig> {
@@ -56,6 +64,8 @@ export async function fetchPayrollConfig(): Promise<PayrollConfig> {
         } catch (e) {
           console.error("Failed to parse dynamic payroll tiers:", e);
         }
+      } else if (row.config_key === 'overtime_effective_month' && row.label && /^\d{4}-\d{2}$/.test(row.label.trim())) {
+        config.overtime_effective_month = row.label.trim();
       } else if (row.config_key !== 'payroll_tiers_json') {
         config[row.config_key] = row.config_value;
       }

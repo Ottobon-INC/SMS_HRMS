@@ -47,7 +47,9 @@ export function getShiftPunchInWindow(
   todayShift: DutyRosterShift | null,
   now: Date = new Date()
 ): ShiftWindowStatus {
-  const currentMinutes = now.getHours() * 60 + now.getMinutes();
+  const istTimeStr = now.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false });
+  const [istH, istM] = istTimeStr.split(':').map(Number);
+  const currentMinutes = (Number.isFinite(istH) ? istH : now.getHours()) * 60 + (Number.isFinite(istM) ? istM : now.getMinutes());
 
   // 1. Assigned Duty Roster Shift
   if (todayShift) {
@@ -200,12 +202,15 @@ export function getShiftPunchInWindow(
     };
   }
 
-  // Past cutoff when unassigned -> Missed Punch required
+  // Past cutoff when unassigned -> Missed Punch required (keep existing cutoffs & show clear next-shift context)
   let cutoffStr = '10:30 AM (Morning/Day)';
+  let detailMsg = 'Direct punch-in is closed (Cutoff: 10:30 AM (Morning/Day)). Afternoon window is 01:00 PM–01:30 PM; otherwise submit a Missed Punch Request.';
   if (currentMinutes > 13 * 60 + 30 && currentMinutes < 20 * 60) {
     cutoffStr = '01:30 PM (Afternoon Shift)';
+    detailMsg = 'Afternoon punch-in window closed at 01:30 PM (Night window opens 08:00 PM–08:30 PM). Submit a Missed Punch Request for late Afternoon entry.';
   } else if (currentMinutes > 20 * 60 + 30) {
     cutoffStr = '08:30 PM (Night Shift)';
+    detailMsg = 'Direct punch-in is closed (Cutoff: 08:30 PM (Night Shift)). Please submit a Missed Punch Request.';
   }
 
   return {
@@ -218,6 +223,6 @@ export function getShiftPunchInWindow(
     cutoffTime: cutoffStr,
     isEarly: false,
     isLate: true,
-    message: `Direct punch-in is closed (Cutoff: ${cutoffStr}). Please submit a Missed Punch Request.`
+    message: detailMsg
   };
 }

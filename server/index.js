@@ -105,6 +105,25 @@ function sanitizeCustomFields(raw) {
     .filter(item => item.label.length > 0 || item.value.length > 0);
 }
 
+async function fetchAllRowsPaged(table, orderCol = 'id', pageSize = 1000) {
+  const all = [];
+  let offset = 0;
+  while (true) {
+    let q = supabase.from(table).select('*').range(offset, offset + pageSize - 1);
+    if (orderCol) q = q.order(orderCol, { ascending: true });
+    const { data, error } = await q;
+    if (error) {
+      if (offset === 0) throw error;
+      break;
+    }
+    const batch = data || [];
+    all.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += pageSize;
+  }
+  return all;
+}
+
 // Basic health check endpoint
 app.get(['/health', '/api/health'], (req, res) => {
   res.json({
@@ -200,26 +219,28 @@ app.get(['/api/hrms/directory', '/hrms/directory'], async (req, res) => {
 
     const [
       { data: employees, error: empErr },
-      { data: attendance },
-      { data: leaveRequests },
+      attendance,
+      leaveRequests,
       { data: leaveBalances },
       { data: payroll },
       { data: advanceRequests },
       { data: locationPins },
       { data: monthlyLeaveQuota },
-      { data: missedPunchRequests },
-      { data: dutyRoster }
+      missedPunchRequests,
+      dutyRoster,
+      overtimeRequests
     ] = await Promise.all([
       supabase.from('sms_hrms_employees').select('*').order('id', { ascending: true }),
-      supabase.from('sms_hrms_attendance').select('*'),
-      supabase.from('sms_hrms_leave_requests').select('*'),
+      fetchAllRowsPaged('sms_hrms_attendance', 'date').catch(() => []),
+      fetchAllRowsPaged('sms_hrms_leave_requests', 'from_date').catch(() => []),
       supabase.from('sms_hrms_leave_balances').select('*'),
       supabase.from('sms_hrms_payroll').select('*'),
       supabase.from('sms_hrms_advance_requests').select('*'),
       supabase.from('sms_hrms_location_pins').select('*'),
       supabase.from('sms_hrms_monthly_leave_quota').select('*'),
-      supabase.from('sms_hrms_missed_punch_requests').select('*'),
-      supabase.from('sms_hrms_duty_roster').select('*')
+      fetchAllRowsPaged('sms_hrms_missed_punch_requests', 'missed_date').catch(() => []),
+      fetchAllRowsPaged('sms_hrms_duty_roster', 'shift_date').catch(() => []),
+      fetchAllRowsPaged('sms_hrms_overtime_requests', 'work_date').catch(() => [])
     ]);
 
     if (empErr) console.warn('Employees query notice:', empErr);
@@ -234,7 +255,8 @@ app.get(['/api/hrms/directory', '/hrms/directory'], async (req, res) => {
       sms_hrms_location_pins: locationPins || [],
       sms_hrms_monthly_leave_quota: monthlyLeaveQuota || [],
       sms_hrms_missed_punch_requests: missedPunchRequests || [],
-      sms_hrms_duty_roster: dutyRoster || []
+      sms_hrms_duty_roster: dutyRoster || [],
+      sms_hrms_overtime_requests: overtimeRequests || []
     });
   } catch (err) {
     console.error('Directory fetch error:', err);
@@ -570,11 +592,16 @@ app.post(['/api/hrms/attendance/clock-in', '/hrms/attendance/clock-in'], async (
 
     const { data: existingSessions, error: sessionErr } = await supabase
       .from('sms_hrms_attendance')
-      .select('session_number')
+      .select('id, session_number, check_in_time, check_out_time')
       .eq('employee_id', empId)
       .eq('date', todayStr);
 
     if (sessionErr) throw sessionErr;
+
+    const alreadyOpenToday = (existingSessions || []).find((s) => s.check_in_time && s.check_out_time === null);
+    if (alreadyOpenToday) {
+      return res.json({ success: true, record: alreadyOpenToday });
+    }
 
     let nextSessionNumber = 1;
     if (existingSessions && existingSessions.length > 0) {
@@ -655,9 +682,9 @@ app.post(['/api/hrms/attendance/clock-out', '/hrms/attendance/clock-out'], async
 
     if (fetchErr) throw fetchErr;
 
-    let activeSession = existingSessions?.find(s => s.check_out_time === null);
+    let activeSession = existingSessions?.find(s => Boolean(s.check_in_time) && s.check_out_time === null);
 
-    // Fallback to open overnight shift from yesterday (checked in >= 16:00)
+    // Match ANY unclosed overnight shift from yesterday (Afternoon 13:00+ or Night 20:00+) within 18 hours
     if (!activeSession) {
       const [y, m, d] = todayStr.split('-').map(Number);
       const yesterdayStr = new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
@@ -670,9 +697,17 @@ app.post(['/api/hrms/attendance/clock-out', '/hrms/attendance/clock-out'], async
         .not('check_in_time', 'is', null)
         .order('session_number', { ascending: false });
 
+      const nowMs = Date.now();
       activeSession = (yesterdaySessions || []).find(s => {
-        const inHour = Number(String(s.check_in_time || '').split(':')[0]);
-        return Number.isFinite(inHour) && inHour >= 16;
+        const parts = String(s.check_in_time || '').split(':');
+        if (parts.length < 2) return false;
+        const hh = parts[0].padStart(2, '0');
+        const mm = parts[1].padStart(2, '0');
+        const ss = (parts[2] || '00').slice(0, 2).padStart(2, '0');
+        const startMs = Date.parse(`${s.date}T${hh}:${mm}:${ss}+05:30`);
+        if (!Number.isFinite(startMs)) return false;
+        const elapsedHrs = (nowMs - startMs) / 3600000;
+        return elapsedHrs >= 0 && elapsedHrs <= 18;
       });
     }
 
@@ -705,38 +740,9 @@ app.post(['/api/hrms/attendance/clock-out', '/hrms/attendance/clock-out'], async
         throw error;
       }
     } else {
-      let nextSession = 1;
-      if (existingSessions && existingSessions.length > 0) {
-        nextSession = Math.max(...existingSessions.map(s => s.session_number || 1)) + 1;
-      }
-
-      let payload = {
-        employee_id: empId,
-        date: todayStr,
-        status: normalizedStatus || 'Present',
-        check_out_time: timeStr,
-        session_number: nextSession
-      };
-      if (photoUrl) payload.check_out_photo_url = photoUrl;
-      if (location) payload.check_out_location = location;
-      if (latLng) payload.check_out_lat_lng = latLng;
-      if (punchNote) payload.punch_note = punchNote;
-
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const { data, error } = await supabase
-          .from('sms_hrms_attendance')
-          .insert([payload])
-          .select('*')
-          .single();
-        if (!error) return res.json({ success: true, record: data });
-
-        const stripped = stripMissingAttendanceCols(payload, error);
-        if (stripped) {
-          payload = stripped;
-          continue;
-        }
-        throw error;
-      }
+      return res.status(400).json({
+        error: 'No open check-in session found to punch out from. Please submit a Missed Punch-Out request if needed.'
+      });
     }
   } catch (err) {
     console.error('Clock-out error:', err);
@@ -779,9 +785,51 @@ app.post(['/api/hrms/attendance/auto-expire-missed', '/hrms/attendance/auto-expi
     if (fetchErr) throw fetchErr;
 
     if (openSessions && openSessions.length > 0) {
+      const openDates = Array.from(new Set(openSessions.map(s => s.date).filter(Boolean)));
+      const rosterMap = new Map();
+      if (openDates.length > 0) {
+        const { data: rosterRows } = await supabase
+          .from('sms_hrms_duty_roster')
+          .select('shift_date, shift_start, shift_end, shift_label, is_overnight')
+          .eq('employee_id', empId)
+          .in('shift_date', openDates);
+        (rosterRows || []).forEach(r => rosterMap.set(r.shift_date, r));
+      }
+
+      const nowMs = Date.now();
+      const nowIstTime = new Date(nowMs).toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false });
       for (const session of openSessions) {
         const stLower = String(session.status || '').toLowerCase();
         if (stLower === 'leave' || stLower === 'weekoff' || stLower === 'absent') continue;
+
+        // Respect Night Shift (20:00+) & Afternoon (13:00+) crossing midnight while expiring abandoned Morning shifts next day (>= 05:00 IST / >= 16h)
+        const inParts = String(session.check_in_time || '').split(':');
+        if (inParts.length >= 2) {
+          const startMs = Date.parse(`${session.date}T${inParts[0].padStart(2, '0')}:${inParts[1].padStart(2, '0')}:${(inParts[2] || '00').slice(0, 2).padStart(2, '0')}+05:30`);
+          if (Number.isFinite(startMs)) {
+            const elapsedHours = (nowMs - startMs) / 3600000;
+            const rs = rosterMap.get(session.date);
+            let schedHrs = null;
+            if (rs?.shift_start && rs?.shift_end) {
+              const [h1, m1] = String(rs.shift_start).split(':').map(Number);
+              const [h2, m2] = String(rs.shift_end).split(':').map(Number);
+              if (Number.isFinite(h1) && Number.isFinite(h2)) {
+                const s1 = h1 * 60 + (m1 || 0);
+                const s2 = h2 * 60 + (m2 || 0);
+                schedHrs = ((s2 >= s1 ? s2 - s1 : s2 + 1440 - s1)) / 60;
+              }
+            }
+            const isOvernightShift = Boolean(
+              rs?.is_overnight ||
+              (rs?.shift_start && String(rs.shift_start).slice(0, 5) >= '13:00') ||
+              (!rs?.shift_start && String(session.check_in_time || '').slice(0, 5) >= '13:00')
+            );
+            const isExpired = isOvernightShift
+              ? elapsedHours >= (schedHrs !== null ? Math.min(20, Math.max(14, schedHrs + 6)) : 16)
+              : (nowIstTime >= '05:00:00' || elapsedHours >= 16);
+            if (!isExpired) continue;
+          }
+        }
 
         const sessionDate = session.date;
         const monthStr = sessionDate.slice(0, 7);
@@ -864,6 +912,251 @@ app.post(['/api/hrms/attendance/auto-expire-missed', '/hrms/attendance/auto-expi
   } catch (err) {
     console.error('Auto expire missed punches error:', err);
     return res.status(500).json({ error: 'Failed to auto-expire missed punches', details: err?.message });
+  }
+});
+
+// --- OVERTIME (OT) APPROVALS APIS ---
+app.get(['/api/hrms/overtime', '/hrms/overtime'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const caller = requireAuth(req, res);
+    if (!caller) return;
+
+    let q = supabase
+      .from('sms_hrms_overtime_requests')
+      .select('*')
+      .order('work_date', { ascending: false })
+      .order('created_at', { ascending: false });
+
+    if (req.query.status) {
+      q = q.eq('status', String(req.query.status).toLowerCase());
+    }
+    if (caller.role !== 'admin') {
+      q = q.eq('employee_id', caller.id);
+    }
+    const { data, error } = await q;
+    if (error) throw error;
+    return res.json({ overtimeRequests: data || [] });
+  } catch (err) {
+    console.error('Overtime fetch error:', err);
+    return res.status(500).json({ error: 'Failed to load overtime requests', details: err?.message });
+  }
+});
+
+app.post(['/api/hrms/overtime', '/hrms/overtime'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const caller = requireAuth(req, res);
+    if (!caller) return;
+
+    const payload = req.body || {};
+    const empId = payload.employee_id || payload.employeeId;
+    const workDate = payload.work_date || payload.workDate;
+    const reasonCategory = payload.reason_category || payload.reasonCategory;
+    if (!empId || !workDate || !reasonCategory || reasonCategory === 'forgot_punch_out') {
+      return res.status(400).json({ error: 'Valid overtime employee_id, work_date, and reason_category required.' });
+    }
+    if (caller.role !== 'admin' && caller.id !== empId) {
+      return res.status(403).json({ error: 'Cannot submit overtime on behalf of another employee.' });
+    }
+
+    // 1. Fetch payroll config & enforce effective month gate on server
+    const { data: cfgRows } = await supabase
+      .from('sms_hrms_payroll_config')
+      .select('config_key, config_value, label')
+      .in('config_key', ['overtime_effective_month', 'overtime_grace_minutes', 'overtime_multiplier']);
+
+    let effectiveMonth = '2027-01';
+    let graceMinutes = 30;
+    let multiplier = 1.0;
+    (cfgRows || []).forEach((r) => {
+      if (r.config_key === 'overtime_effective_month' && r.label && /^\d{4}-\d{2}$/.test(String(r.label).trim())) {
+        effectiveMonth = String(r.label).trim();
+      } else if (r.config_key === 'overtime_grace_minutes' && Number(r.config_value) >= 0) {
+        graceMinutes = Number(r.config_value);
+      } else if (r.config_key === 'overtime_multiplier' && Number(r.config_value) > 0) {
+        multiplier = Number(r.config_value);
+      }
+    });
+
+    const targetMonth = String(workDate).slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(targetMonth) || targetMonth < effectiveMonth) {
+      return res.status(400).json({ error: `Overtime claims are only allowed from ${effectiveMonth} onwards.` });
+    }
+
+    // 2. Prevent overwriting already finalized (approved / rejected) OT claims
+    const { data: existingOt } = await supabase
+      .from('sms_hrms_overtime_requests')
+      .select('id, status')
+      .eq('employee_id', empId)
+      .eq('work_date', workDate)
+      .maybeSingle();
+
+    if (existingOt && existingOt.status !== 'pending') {
+      return res.status(409).json({
+        error: `Overtime request for ${workDate} is already ${existingOt.status} and cannot be overwritten.`
+      });
+    }
+
+    // 3. Recompute server-trusted basic salary, session proofs, worked hours & OT math
+    const [{ data: empRow }, { data: attRows }, { data: rosterRow }] = await Promise.all([
+      supabase.from('sms_hrms_employees').select('basic_salary').eq('id', empId).maybeSingle(),
+      supabase
+        .from('sms_hrms_attendance')
+        .select('id, session_number, check_in_time, check_out_time, check_in_location, check_out_location, check_in_photo_url, check_out_photo_url')
+        .eq('employee_id', empId)
+        .eq('date', workDate)
+        .order('session_number', { ascending: true }),
+      supabase
+        .from('sms_hrms_duty_roster')
+        .select('shift_label, shift_start, shift_end')
+        .eq('employee_id', empId)
+        .eq('shift_date', workDate)
+        .maybeSingle()
+    ]);
+
+    const parseTimeToHours = (inT, outT) => {
+      if (!inT || !outT) return null;
+      const [ih, im, is = 0] = String(inT).split(':').map(Number);
+      const [oh, om, os = 0] = String(outT).split(':').map(Number);
+      if ([ih, im, oh, om].some(Number.isNaN)) return null;
+      let secs = (oh * 3600 + om * 60 + os) - (ih * 3600 + im * 60 + is);
+      if (secs < 0) secs += 24 * 3600;
+      return secs / 3600;
+    };
+
+    let scheduledHours = Number(payload.scheduled_hours ?? 8);
+    if (rosterRow?.shift_start && rosterRow?.shift_end && rosterRow?.shift_label !== 'Off') {
+      const sched = parseTimeToHours(rosterRow.shift_start, rosterRow.shift_end);
+      if (sched !== null && sched >= 4) scheduledHours = parseFloat(sched.toFixed(2));
+    }
+
+    const sessions = attRows || [];
+    const firstAtt = sessions.find(r => Boolean(r.check_in_time)) || sessions[0];
+    const lastAtt = [...sessions].reverse().find(r => Boolean(r.check_out_time)) || sessions[sessions.length - 1];
+    const computedCompletedHrs = sessions.reduce((acc, r) => acc + (parseTimeToHours(r.check_in_time, r.check_out_time) || 0), 0);
+    const totalWorkedHours = sessions.some(r => r.check_in_time && r.check_out_time)
+      ? parseFloat(computedCompletedHrs.toFixed(2))
+      : Math.max(0, Math.min(24, Number(payload.total_worked_hours ?? 0)));
+
+    const triggerAfterHours = scheduledHours + graceMinutes / 60;
+    if (totalWorkedHours <= triggerAfterHours) {
+      return res.status(400).json({
+        error: `Worked hours (${totalWorkedHours.toFixed(2)}h) did not exceed shift + buffer (${triggerAfterHours.toFixed(2)}h); not eligible for Overtime.`
+      });
+    }
+    const claimedOtHours = parseFloat(Math.max(0, totalWorkedHours - scheduledHours).toFixed(2));
+
+    const basicSalary = Number(empRow?.basic_salary ?? 0);
+    const [my, mm] = targetMonth.split('-').map(Number);
+    const daysInMonth = new Date(my, mm, 0).getDate() || 30;
+    const hourlyRate = basicSalary > 0 ? parseFloat((basicSalary / daysInMonth / 8).toFixed(2)) : 0;
+    const estAmount = Math.round(claimedOtHours * (hourlyRate * multiplier));
+
+    const sessionSuffix = sessions.length > 1 ? ` (${sessions.length} Sessions)` : '';
+    const baseShiftLabel = rosterRow?.shift_label || payload.shift_label || null;
+    const cleanRow = {
+      employee_id: empId,
+      attendance_id: payload.attendance_id || lastAtt?.id || firstAtt?.id || null,
+      work_date: workDate,
+      shift_label: baseShiftLabel ? `${baseShiftLabel}${sessionSuffix}` : (sessionSuffix ? `Combined${sessionSuffix}` : null),
+      scheduled_hours: scheduledHours,
+      check_in_time: firstAtt?.check_in_time || payload.check_in_time || null,
+      check_out_time: payload.check_out_time || lastAtt?.check_out_time || null,
+      total_worked_hours: totalWorkedHours,
+      claimed_ot_hours: claimedOtHours,
+      approved_ot_hours: null,
+      hourly_rate_snapshot: hourlyRate,
+      ot_multiplier: multiplier,
+      ot_amount: estAmount,
+      reason_category: reasonCategory,
+      reason_details: payload.reason_details || null,
+      check_in_location: firstAtt?.check_in_location || payload.check_in_location || null,
+      check_out_location: payload.check_out_location || lastAtt?.check_out_location || null,
+      check_in_photo_url: firstAtt?.check_in_photo_url || payload.check_in_photo_url || null,
+      check_out_photo_url: payload.check_out_photo_url || lastAtt?.check_out_photo_url || null,
+      status: 'pending',
+      updated_at: new Date().toISOString()
+    };
+
+    const { data, error } = await supabase
+      .from('sms_hrms_overtime_requests')
+      .upsert([cleanRow], { onConflict: 'employee_id,work_date' })
+      .select('*')
+      .single();
+
+    if (error) throw error;
+    return res.json({ success: true, record: data });
+  } catch (err) {
+    console.error('Overtime submit error:', err);
+    return res.status(500).json({ error: 'Failed to submit overtime request', details: err?.message });
+  }
+});
+
+app.patch(['/api/hrms/overtime/:id/decision', '/hrms/overtime/:id/decision'], async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    const { id } = req.params;
+    const body = req.body || {};
+    const status = String(body.status || '').toLowerCase();
+    if (status !== 'approved' && status !== 'rejected') {
+      return res.status(400).json({ error: 'Decision status must be approved or rejected.' });
+    }
+
+    const { data: existingOt, error: otFetchErr } = await supabase
+      .from('sms_hrms_overtime_requests')
+      .select('id, employee_id, work_date, status')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (otFetchErr || !existingOt) {
+      return res.status(404).json({ error: 'Overtime request not found.' });
+    }
+
+    const [{ data: empRow }, { data: multCfg }] = await Promise.all([
+      supabase.from('sms_hrms_employees').select('basic_salary').eq('id', existingOt.employee_id).maybeSingle(),
+      supabase.from('sms_hrms_payroll_config').select('config_value').eq('config_key', 'overtime_multiplier').maybeSingle()
+    ]);
+
+    const multiplier = Number(body.ot_multiplier ?? multCfg?.config_value ?? 1) || 1;
+    const approvedHours = status === 'approved'
+      ? Math.max(0, Math.min(24, Number(body.approved_ot_hours ?? 0)))
+      : 0;
+    const basicSalary = Number(empRow?.basic_salary ?? 0);
+    const [oy, om] = String(existingOt.work_date).slice(0, 7).split('-').map(Number);
+    const daysInMonth = (oy && om) ? new Date(oy, om, 0).getDate() : 30;
+    const hourlyRate = basicSalary > 0 ? parseFloat((basicSalary / daysInMonth / 8).toFixed(2)) : Number(body.hourly_rate_snapshot ?? 0);
+    const computedAmount = status === 'approved'
+      ? Math.round(approvedHours * (basicSalary > 0 ? (basicSalary / daysInMonth / 8) * multiplier : hourlyRate * multiplier))
+      : 0;
+
+    const updatePayload = {
+      status,
+      approved_ot_hours: approvedHours,
+      hourly_rate_snapshot: hourlyRate,
+      ot_multiplier: multiplier,
+      ot_amount: computedAmount,
+      admin_note: body.admin_note || null,
+      resolved_by: admin.id,
+      resolved_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+
+    const { data, error } = await supabase
+      .from('sms_hrms_overtime_requests')
+      .update(updatePayload)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error) throw error;
+    return res.json({ success: true, record: data });
+  } catch (err) {
+    console.error('Overtime decision error:', err);
+    return res.status(500).json({ error: 'Failed to update overtime decision', details: err?.message });
   }
 });
 

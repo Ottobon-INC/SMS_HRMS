@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
-import { Landmark, Play, CheckCircle2, User, HelpCircle, DollarSign, Plus, Wallet, CalendarDays } from 'lucide-react';
-import { Language, Employee, Payslip, AdvanceRequest } from '../types';
+import React, { useEffect, useState } from 'react';
+import { Landmark, Play, CheckCircle2, User, HelpCircle, DollarSign, Plus, Wallet, CalendarDays, Clock } from 'lucide-react';
+import { Language, Employee, Payslip, AdvanceRequest, OvertimeRequest } from '../types';
 import { translations } from '../translations';
 import PayrollModule from './PayrollModule';
 import { generateMonthOptions, formatMonth, getIstMonthStr } from '../lib/utils';
+import { fetchPayrollConfig, PayrollConfig, defaultPayrollConfig } from '../lib/services/payroll-config-service';
+import { calculateApprovedMonthlyOvertime, isOvertimeEffectiveForMonthOrDate } from '../shared/utils/date-format';
 import {
   formatShortDate,
   formatYYYYMM,
@@ -17,7 +19,7 @@ interface AdminPayrollProps {
   language: 'en' | 'te';
   employees: Employee[];
   onRunBulkPayroll: (month: string) => void;
-  onGenerateSinglePayslip: (employeeId: string, month: string, basicPay: number, hasExisting: boolean, approvedAdvances: AdvanceRequest[], attendanceRecords: any[], leaveRequests: any[], joiningDate?: string, missedPunchRequests?: any[], statutorySnapshot?: import('../types').StatutorySnapshot, existingPayslip?: Payslip, shifts?: import('../types').DutyRosterShift[]) => void | Promise<void>;
+  onGenerateSinglePayslip: (employeeId: string, month: string, basicPay: number, hasExisting: boolean, approvedAdvances: AdvanceRequest[], attendanceRecords: any[], leaveRequests: any[], joiningDate?: string, missedPunchRequests?: any[], statutorySnapshot?: import('../types').StatutorySnapshot, existingPayslip?: Payslip, shifts?: import('../types').DutyRosterShift[], overtimeRequests?: OvertimeRequest[]) => void | Promise<void>;
   onUpdatePayslip: (employeeId: string, updatedSlip: Payslip) => void | Promise<void>;
   onDeletePayslip?: (employeeId: string, month: string, payslipId?: string) => void | Promise<void>;
   onUpdateEmployee?: (employeeId: string, updates: Partial<Employee>) => void | Promise<void>;
@@ -41,6 +43,11 @@ export default function AdminPayroll({
 
   // Notice Banner state
   const [showNotification, setShowNotification] = useState<string | null>(null);
+  const [otPolicyConfig, setOtPolicyConfig] = useState<PayrollConfig>(defaultPayrollConfig);
+
+  useEffect(() => {
+    fetchPayrollConfig().then(setOtPolicyConfig).catch(() => {});
+  }, []);
 
   const eligibleEmployees = employees.filter(e => e.role !== 'admin');
   const activeStaff = eligibleEmployees.filter(e => e.status !== 'inactive');
@@ -276,7 +283,8 @@ export default function AdminPayroll({
                         customFields: activeEmployee.customPayrollFields || []
                       },
                       existingSlip,
-                      activeEmployee.shifts || []
+                      activeEmployee.shifts || [],
+                      activeEmployee.overtimeRequests || []
                     );
                     setShowNotification(language === 'te' ? 'సాలరీ స్లిప్ సృష్టించబడింది!' : 'Successfully generated individual payslip!');
                   } catch (err: any) {
@@ -405,6 +413,83 @@ export default function AdminPayroll({
               );
             })()}
 
+            {/* Overtime Clarity & Payslip Sync Banner */}
+            {(() => {
+              const otActive = isOvertimeEffectiveForMonthOrDate(
+                singlePayrollMonth,
+                otPolicyConfig.overtime_effective_month
+              );
+              const monthOts = (activeEmployee.overtimeRequests || []).filter(o =>
+                o.workDate.startsWith(singlePayrollMonth)
+              );
+              const targetExistingSlip = (activeEmployee.payslips || []).find(
+                p => p.month === singlePayrollMonth
+              );
+              const savedOtPay = (targetExistingSlip?.allowances || []).find(a => a.nameKey === 'overtimePay')?.amount ?? 0;
+
+              if (!otActive || (monthOts.length === 0 && savedOtPay === 0)) return null;
+
+              const otSummary = calculateApprovedMonthlyOvertime(
+                activeEmployee.overtimeRequests || [],
+                activeEmployee.basicSalary,
+                singlePayrollMonth,
+                otPolicyConfig.overtime_multiplier,
+                otPolicyConfig.overtime_effective_month,
+                {
+                  attendanceRecords: activeEmployee.attendanceRecords || [],
+                  leaveRequests: activeEmployee.leaveRequests || [],
+                  shifts: activeEmployee.shifts || [],
+                }
+              );
+              const pendingOts = monthOts.filter(o => o.status === 'pending');
+              const isManualLockMismatch = Boolean(
+                targetExistingSlip && targetExistingSlip.isManuallyEdited && savedOtPay !== otSummary.totalPay
+              );
+              const isOutOfSync = Boolean(
+                targetExistingSlip && !targetExistingSlip.isManuallyEdited && savedOtPay !== otSummary.totalPay
+              );
+
+              return (
+                <div className="bg-indigo-50/60 border border-indigo-100 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 print:hidden">
+                  <div className="flex items-start gap-2.5">
+                    <Clock className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                    <div className="text-xs">
+                      <h4 className="font-extrabold text-indigo-950">
+                        Overtime Summary ({formatMonth(singlePayrollMonth, language)})
+                      </h4>
+                      <p className="text-[11px] text-indigo-800 mt-0.5">
+                        Approved: <strong>{otSummary.totalHours.toFixed(2)} hrs</strong> (<strong>₹{otSummary.totalPay.toLocaleString('en-IN')}</strong>)
+                        {pendingOts.length > 0 && (
+                          <span className="text-amber-700 font-bold ml-2">
+                            • {pendingOts.length} Pending Claim(s) Awaiting Review
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {isManualLockMismatch ? (
+                      <span className="px-3 py-1 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-bold">
+                        Manual Edit Active (Saved OT: ₹{savedOtPay.toLocaleString('en-IN')}) — Regenerate to pull ₹{otSummary.totalPay.toLocaleString('en-IN')}
+                      </span>
+                    ) : isOutOfSync ? (
+                      <span className="px-3 py-1 rounded-xl bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-bold">
+                        Payslip Out of Sync (Saved: ₹{savedOtPay.toLocaleString('en-IN')}) — Click Regenerate
+                      </span>
+                    ) : targetExistingSlip ? (
+                      <span className="px-3 py-1 rounded-xl bg-emerald-100 border border-emerald-200 text-emerald-800 text-[11px] font-bold">
+                        Payslip Synced (₹{savedOtPay.toLocaleString('en-IN')})
+                      </span>
+                    ) : (
+                      <span className="px-3 py-1 rounded-xl bg-white border border-indigo-200 text-indigo-800 text-[11px] font-bold">
+                        Ready: ₹{otSummary.totalPay.toLocaleString('en-IN')}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
             {(activeEmployee.payslips || []).length > 0 && (
               <div className="p-1 bg-slate-50/50 rounded-2xl border border-slate-100">
                 <PayrollModule
@@ -429,6 +514,7 @@ export default function AdminPayroll({
                   leaveRequests={activeEmployee.leaveRequests || []}
                   missedPunchRequests={activeEmployee.missedPunchRequests || []}
                   shifts={activeEmployee.shifts || []}
+                  overtimeRequests={activeEmployee.overtimeRequests || []}
                 />
               </div>
             )}

@@ -5,6 +5,7 @@ import { translations } from '../translations';
 import { fetchMissedPunchRequests, approveMissedPunchRequest, rejectMissedPunchRequest } from '../lib/services/missed-punch-service';
 import { supabase } from '../lib/supabase-client';
 import { DB_TABLES } from '../core/database.tables';
+import { resolveEffectiveShiftForDay } from '../lib/utils/attendance-mispunch';
 
 interface AdminMissedPunchesProps {
   language: Language;
@@ -209,6 +210,10 @@ export default function AdminMissedPunches({ language, employees, adminId }: Adm
               const isInvalidOut = req.punchType === 'out' && (!hasCheckIn || dayRecords.some(r => r.status === 'leave' || r.status === 'absent'));
               const shift = getShiftInfo(req.employeeId, req.missedDate);
               const appliedTimeStr = formatAppliedAt(req.createdAt);
+              const appliedIstHHMM = req.createdAt
+                ? new Date(req.createdAt).toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false }).slice(0, 5)
+                : null;
+              const inferredShiftLabel = resolveEffectiveShiftForDay(undefined, recordedInTime || appliedIstHHMM).shiftLabel;
               const isProcessingThis = processingId === req.id;
 
               return (
@@ -244,7 +249,7 @@ export default function AdminMissedPunches({ language, employees, adminId }: Adm
                             <><strong className="text-slate-800">{shift.shiftLabel}</strong> ({shift.shiftStart} - {shift.shiftEnd})</>
                           ) : (
                             <strong className="text-slate-800">
-                              {recordedInTime ? `In: ${recordedInTime}` : 'Open Window (06:00–10:30)'}
+                              {recordedInTime ? `${inferredShiftLabel} • In: ${recordedInTime}` : inferredShiftLabel}
                             </strong>
                           )}
                         </span>
